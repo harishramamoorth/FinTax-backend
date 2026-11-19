@@ -19,6 +19,7 @@ class DriveService:
         self._creds = self._build_creds()
         self._cache: dict[tuple[str, str], str] = {}  # (parent_id, name) -> folder_id
         self._lock = threading.Lock()
+        self._upload_slots = threading.BoundedSemaphore(5)  # max 5 parallel uploads
 
     @staticmethod
     def _build_creds():
@@ -56,7 +57,7 @@ class DriveService:
         res = svc.files().list(
             q=q, fields="files(id)", pageSize=1,
             supportsAllDrives=True, includeItemsFromAllDrives=True,
-        ).execute()
+        ).execute(num_retries=5)
         files = res.get("files", [])
 
         if files:
@@ -65,7 +66,7 @@ class DriveService:
             folder_id = svc.files().create(
                 body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
                 fields="id", supportsAllDrives=True,
-            ).execute()["id"]
+            ).execute(num_retries=5)["id"]
 
         self._cache[key] = folder_id
         return folder_id
@@ -92,16 +93,17 @@ class DriveService:
     def upload(self, folder_id: str, filename: str, fileobj: BinaryIO, mime: str, size: int) -> str:
         fileobj.seek(0)
         media = MediaIoBaseUpload(fileobj, mimetype=mime, resumable=size > 5 * 1024 * 1024)
-        created = self._svc().files().create(
-            body={"name": filename, "parents": [folder_id]},
-            media_body=media, fields="id", supportsAllDrives=True,
-        ).execute()
+        with self._upload_slots:
+            created = self._svc().files().create(
+                body={"name": filename, "parents": [folder_id]},
+                media_body=media, fields="id", supportsAllDrives=True,
+            ).execute(num_retries=5)
         return created["id"]
 
     def stream(self, drive_file_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
         svc = self._svc()
         # fail early (before response headers go out) if the file is missing
-        svc.files().get(fileId=drive_file_id, fields="id", supportsAllDrives=True).execute()
+        svc.files().get(fileId=drive_file_id, fields="id", supportsAllDrives=True).execute(num_retries=5)
         return self._iter_chunks(svc, drive_file_id, chunk_size)
 
     @staticmethod
@@ -111,7 +113,7 @@ class DriveService:
         downloader = MediaIoBaseDownload(buf, req, chunksize=chunk_size)
         done = False
         while not done:
-            _, done = downloader.next_chunk()
+            _, done = downloader.next_chunk(num_retries=5)
             yield buf.getvalue()
             buf.seek(0)
             buf.truncate(0)
@@ -120,7 +122,7 @@ class DriveService:
         """Move to Drive trash (recoverable) rather than permanently deleting."""
         self._svc().files().update(
             fileId=drive_file_id, body={"trashed": True}, supportsAllDrives=True
-        ).execute()
+        ).execute(num_retries=5)
 
 
 drive = DriveService()

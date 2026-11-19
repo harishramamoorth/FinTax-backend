@@ -7,4 +7,5 @@ pydantic-settings
 alembic
 google-api-python-client
 google-auth
+google-auth-oauthlib
 tzdata
