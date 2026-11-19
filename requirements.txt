@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-multipart
+sqlalchemy>=2.0
+psycopg2-binary
+pydantic-settings
+alembic
+google-api-python-client
+google-auth
+tzdata
