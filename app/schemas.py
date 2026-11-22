@@ -11,6 +11,20 @@ class Category(str, Enum):
     correspondence = "Correspondence"
     formation = "Formation"
 
+    @classmethod
+    def _missing_(cls, value):
+        if isinstance(value, str):
+            val_lower = value.strip().lower()
+            if val_lower in {"formation", "company documents", "company_documents", "company"}:
+                return cls.formation
+            if val_lower in {"payroll", "lohn"}:
+                return cls.payroll
+            if val_lower in {"accounting", "buchhaltung"}:
+                return cls.accounting
+            if val_lower in {"correspondence", "korrespondenz", "letters"}:
+                return cls.correspondence
+        return None
+
 
 class FileOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -26,6 +40,8 @@ class FileOut(BaseModel):
     size_bytes: int
     uploaded_by: str | None
     uploaded_at: datetime
+    warning: str | None = None
+    document_type: str | None = None
 
     @computed_field
     @property

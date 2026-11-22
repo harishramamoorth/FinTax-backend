@@ -1,6 +1,9 @@
 import io
+import socket
 import threading
 from typing import BinaryIO, Iterator
+
+socket.setdefaulttimeout(30)
 
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -81,11 +84,19 @@ class DriveService:
             return parent
 
     def init_year(self, client_folder: str, year: int) -> int:
-        """Pre-create Category/01..12 + CSVs for a client-year. Returns folder count."""
+        """Pre-create Category/01..12 + 00_CSV folders for a client-year. Returns folder count."""
         count = 0
         for cat in CATEGORIES:
-            for leaf in [f"{m:02d}" for m in range(1, 13)] + ["CSVs"]:
-                self.ensure_path(["clientauth", client_folder, str(year), cat, leaf])
+            # Top-level CSV folder for category
+            self.ensure_path(["clientauth", client_folder, str(year), cat, "00_CSV"])
+            count += 1
+            for m in range(1, 13):
+                month_str = f"{m:02d}"
+                # Month folder
+                self.ensure_path(["clientauth", client_folder, str(year), cat, month_str])
+                count += 1
+                # Month-level 00_CSV folder inside each month
+                self.ensure_path(["clientauth", client_folder, str(year), cat, month_str, "00_CSV"])
                 count += 1
         return count
 
