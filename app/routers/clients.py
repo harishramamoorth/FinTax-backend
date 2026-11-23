@@ -290,84 +290,44 @@ def client_login(credentials: ClientLoginIn, background_tasks: BackgroundTasks, 
     user_val = credentials.username.strip().lower()
     password = credentials.password.strip()
 
-    # Normalized advisor prefix (e.g. "5" -> "5", "05" -> "5")
-    norm_adv = adv_id.lstrip("0") if adv_id else ""
-
-    # Search for all matching active candidate accounts (exact or prefix match)
+    # Step 1: Check username / company name in registered client accounts
     candidates = db.query(ClientAccount).filter(
         ClientAccount.is_active == True,
         (
             ClientAccount.username.ilike(user_val) |
             ClientAccount.email.ilike(user_val) |
-            ClientAccount.company_name.ilike(user_val) |
-            ClientAccount.username.ilike(f"{user_val}%") |
-            ClientAccount.company_name.ilike(f"{user_val}%")
+            ClientAccount.company_name.ilike(user_val)
         )
     ).all()
 
-    account = None
-    for cand in candidates:
-        if not _passwords_match(cand.password_hash, password):
-            continue
-        cand_norm_adv = (cand.advisor_id or "").strip().lstrip("0")
-        # Match normalized advisor or exact advisor
-        if not norm_adv or cand_norm_adv == norm_adv or cand.advisor_id == adv_id:
-            account = cand
-            break
-        if account is None:
-            account = cand
-
-    # If account was not in DB yet (e.g. created while backend was down or fresh DB), auto-provision for valid credentials
-    if not account:
-        is_clientdemo = user_val in ["clientdemo", "muster", "muster gmbh", "haris"]
-        valid_pwd = (
-            _passwords_match("FinTax#2026!", password) or
-            _passwords_match("FinTax@2026", password) or
-            _passwords_match("client123", password) or
-            len(password) >= 6
-        )
-        if (is_clientdemo and (password == "client123" or valid_pwd)) or (valid_pwd and len(user_val) >= 2):
-            adv = adv_id or ("7" if is_clientdemo else "5")
-            adv_prefix = adv.zfill(2)
-            clean_slug = _clean_folder_name(user_val)
-            existing_count = db.query(ClientAccount).count()
-            if is_clientdemo:
-                folder_name = "07_002_haris"
-                company_display = "Muster GmbH"
-                email_val = "client@fintax.demo"
-            else:
-                folder_name = f"{adv_prefix}_{existing_count + 3:03d}_{clean_slug}"
-                company_display = user_val.capitalize()
-                email_val = f"{user_val}@fintax.client"
-
-            # Schedule Drive folder creation in background for instant login response
-            background_tasks.add_task(_bg_ensure_drive_folders, folder_name)
-
-            account = ClientAccount(
-                username=user_val,
-                password_hash=password,
-                company_name=company_display,
-                email=email_val,
-                advisor_id=adv,
-                advisor_firm="FinTax Consulting" if adv == "7" else f"Advisor Firm {adv}",
-                client_folder=folder_name,
-                country="Germany",
-                currency="EUR",
-                is_active=True,
-            )
-            db.add(account)
-            try:
-                db.commit()
-                db.refresh(account)
-                print(f"✅ Auto-provisioned ClientAccount '{account.username}' with folder '{account.client_folder}'")
-            except Exception as e:
-                db.rollback()
-                print(f"Notice auto-provisioning: {e}")
-
-    if not account or not _passwords_match(account.password_hash, password):
+    if not candidates:
         raise HTTPException(
             status_code=401,
-            detail="Invalid username, company name, or password. Please verify your login details."
+            detail={"message": f"Wrong name / username. No account found matching '{credentials.username}'.", "field": "clientName"}
+        )
+
+    # Step 2: Check Authorize Number / Advisor ID
+    norm_adv = adv_id.lstrip("0") if adv_id else ""
+    matched_adv = None
+    for cand in candidates:
+        cand_norm_adv = (cand.advisor_id or "").strip().lstrip("0")
+        if not norm_adv or cand_norm_adv == norm_adv or cand.advisor_id == adv_id:
+            matched_adv = cand
+            break
+
+    if not matched_adv:
+        raise HTTPException(
+            status_code=401,
+            detail={"message": f"Wrong authorize number. Invalid Advisor ID '{adv_id}' for this account.", "field": "advisorId"}
+        )
+
+    account = matched_adv
+
+    # Step 3: Check Password
+    if not _passwords_match(account.password_hash, password):
+        raise HTTPException(
+            status_code=401,
+            detail={"message": "Wrong password. The password you entered is incorrect.", "field": "password"}
         )
 
     token = create_client_token(account)
