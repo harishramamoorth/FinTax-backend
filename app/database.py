@@ -1,5 +1,6 @@
 import logging
 import socket
+from pathlib import Path
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -21,7 +22,8 @@ def _init_engine():
             return test_engine
         except Exception:
             logger.info("PostgreSQL is offline on localhost:5432. Using fast local SQLite fintax.db")
-            eng = create_engine("sqlite:///./fintax.db", connect_args={"check_same_thread": False})
+            db_file = Path(__file__).resolve().parent.parent / "fintax.db"
+            eng = create_engine(f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False})
             return eng
     eng = create_engine(db_url, pool_pre_ping=True)
     return eng

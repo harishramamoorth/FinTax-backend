@@ -135,5 +135,19 @@ class DriveService:
             fileId=drive_file_id, body={"trashed": True}, supportsAllDrives=True
         ).execute(num_retries=5)
 
+    def list_files(self, folder_id: str) -> list[dict]:
+        """List active non-trashed files directly under a folder ID."""
+        try:
+            svc = self._svc()
+            q = f"'{folder_id}' in parents and trashed = false"
+            res = svc.files().list(
+                q=q, fields="files(id, name, mimeType, size, createdTime, modifiedTime)",
+                supportsAllDrives=True, includeItemsFromAllDrives=True, pageSize=1000
+            ).execute(num_retries=3)
+            return res.get("files", [])
+        except Exception as e:
+            print(f"Notice listing Drive folder {folder_id}: {e}")
+            return []
+
 
 drive = DriveService()
