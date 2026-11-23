@@ -246,13 +246,15 @@ def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
     # Normalized advisor prefix (e.g. "5" -> "5", "05" -> "5")
     norm_adv = adv_id.lstrip("0") if adv_id else ""
 
-    # Search for all matching active candidate accounts
+    # Search for all matching active candidate accounts (exact or prefix match)
     candidates = db.query(ClientAccount).filter(
         ClientAccount.is_active == True,
         (
             ClientAccount.username.ilike(user_val) |
             ClientAccount.email.ilike(user_val) |
-            ClientAccount.company_name.ilike(user_val)
+            ClientAccount.company_name.ilike(user_val) |
+            ClientAccount.username.ilike(f"{user_val}%") |
+            ClientAccount.company_name.ilike(f"{user_val}%")
         )
     ).all()
 
