@@ -1,7 +1,7 @@
 import re
 import uuid
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -36,37 +36,50 @@ def _clean_folder_name(raw: str) -> str:
     return cleaned or "client"
 
 
-def seed_default_client(db: Session):
-    """Seed the default client 07_002_haris if not present."""
-    from app.database import Base, engine
+def _bg_ensure_drive_folders(folder_name: str):
+    """Asynchronously verify/create Google Drive directories without blocking HTTP response."""
     try:
-        Base.metadata.create_all(bind=engine)
-    except Exception:
-        pass
+        drive.ensure_path(["clientauth", folder_name])
+        for cat in ["Formation", "Payroll", "Accounting", "Correspondence"]:
+            drive.ensure_path(["clientauth", folder_name, "2026", cat])
+        print(f"✅ Drive folders verified in background: clientauth/{folder_name}")
+    except Exception as drive_err:
+        print(f"Notice: background Drive folder init for {folder_name}: {drive_err}")
 
-    existing = db.query(ClientAccount).filter(
-        (ClientAccount.username == "clientdemo") | (ClientAccount.client_folder == "07_002_haris")
-    ).first()
-    if not existing:
-        default_client = ClientAccount(
-            username="clientdemo",
-            password_hash="client123",
-            company_name="Muster GmbH",
-            email="client@fintax.demo",
-            advisor_id="7",
-            advisor_firm="FinTax Consulting",
-            client_folder="07_002_haris",
-            country="Germany",
-            currency="EUR",
-            is_active=True,
-        )
-        db.add(default_client)
-        try:
+
+_DEFAULT_CLIENT_SEEDED = False
+
+
+def seed_default_client(db: Session):
+    """Seed the default client 07_002_haris if not present (runs once)."""
+    global _DEFAULT_CLIENT_SEEDED
+    if _DEFAULT_CLIENT_SEEDED:
+        return
+
+    try:
+        existing = db.query(ClientAccount).filter(
+            (ClientAccount.username == "clientdemo") | (ClientAccount.client_folder == "07_002_haris")
+        ).first()
+        if not existing:
+            default_client = ClientAccount(
+                username="clientdemo",
+                password_hash="client123",
+                company_name="Muster GmbH",
+                email="client@fintax.demo",
+                advisor_id="7",
+                advisor_firm="FinTax Consulting",
+                client_folder="07_002_haris",
+                country="Germany",
+                currency="EUR",
+                is_active=True,
+            )
+            db.add(default_client)
             db.commit()
             print("✅ Default client 07_002_haris seeded in DB.")
-        except Exception as e:
-            db.rollback()
-            print(f"Notice during seeding: {e}")
+        _DEFAULT_CLIENT_SEEDED = True
+    except Exception as e:
+        db.rollback()
+        print(f"Notice during seeding: {e}")
 
 
 @router.get("/clients", response_model=List[ClientOut])
@@ -77,7 +90,7 @@ def get_clients(db: Session = Depends(get_db)):
 
 
 @router.post("/clients", response_model=ClientOut, status_code=status.HTTP_201_CREATED)
-def create_client(payload: ClientCreate, db: Session = Depends(get_db)):
+def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     seed_default_client(db)
 
     # 1. Check if username or email already exists
@@ -119,17 +132,8 @@ def create_client(payload: ClientCreate, db: Session = Depends(get_db)):
     if existing_folder:
         client_folder = f"{client_folder}_{uuid.uuid4().hex[:4]}"
 
-    # 3. Create Google Drive folder in reality under clientauth
-    try:
-        # A. Ensure folder 'clientauth/<client_folder>' exists
-        drive.ensure_path(["clientauth", client_folder])
-        # B. Pre-create 2026 category folders: Formation, Payroll, Accounting, Correspondence
-        for cat in ["Formation", "Payroll", "Accounting", "Correspondence"]:
-            drive.ensure_path(["clientauth", client_folder, "2026", cat])
-        print(f"✅ Google Drive folder created: clientauth/{client_folder} (with 2026 functional areas)")
-    except Exception as drive_err:
-        print(f"⚠️ Warning: Could not create Drive folder synchronously: {drive_err}")
-        # We proceed so the client is not blocked if Drive is temporarily unreachable
+    # 3. Schedule Drive folder creation in background (zero latency for user)
+    background_tasks.add_task(_bg_ensure_drive_folders, client_folder)
 
     # 4. Save to database
     new_account = ClientAccount(
@@ -236,7 +240,7 @@ def delete_client(client_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/client-login", response_model=ClientLoginOut)
-def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
+def client_login(credentials: ClientLoginIn, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     seed_default_client(db)
 
     adv_id = credentials.advisor_id.strip() if credentials.advisor_id else ""
@@ -293,12 +297,8 @@ def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
                 company_display = user_val.capitalize()
                 email_val = f"{user_val}@fintax.client"
 
-            try:
-                drive.ensure_path(["clientauth", folder_name])
-                for cat in ["Formation", "Payroll", "Accounting", "Correspondence"]:
-                    drive.ensure_path(["clientauth", folder_name, "2026", cat])
-            except Exception:
-                pass
+            # Schedule Drive folder creation in background for instant login response
+            background_tasks.add_task(_bg_ensure_drive_folders, folder_name)
 
             account = ClientAccount(
                 username=user_val,

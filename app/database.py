@@ -1,6 +1,6 @@
 import logging
 import socket
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
@@ -21,11 +21,28 @@ def _init_engine():
             return test_engine
         except Exception:
             logger.info("PostgreSQL is offline on localhost:5432. Using fast local SQLite fintax.db")
-            return create_engine("sqlite:///./fintax.db", connect_args={"check_same_thread": False})
-    return create_engine(db_url, pool_pre_ping=True)
+            eng = create_engine("sqlite:///./fintax.db", connect_args={"check_same_thread": False})
+            return eng
+    eng = create_engine(db_url, pool_pre_ping=True)
+    return eng
 
 
 engine = _init_engine()
+
+# Ultra-fast SQLite WAL mode & caching optimization
+@event.listens_for(engine, "connect")
+def set_sqlite_pragma(dbapi_connection, connection_record):
+    if "sqlite" in str(engine.url):
+        try:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA synchronous=NORMAL;")
+            cursor.execute("PRAGMA cache_size=10000;")
+            cursor.execute("PRAGMA temp_store=MEMORY;")
+            cursor.close()
+        except Exception:
+            pass
+
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
@@ -33,10 +50,17 @@ class Base(DeclarativeBase):
     pass
 
 
+_TABLES_ENSURED = False
+
+
 def ensure_tables(eng=None):
+    global _TABLES_ENSURED
+    if _TABLES_ENSURED:
+        return
     try:
         from . import models  # noqa: F401 - registers models
         Base.metadata.create_all(bind=eng or engine)
+        _TABLES_ENSURED = True
     except Exception as err:
         logger.warning("Table verification notice: %s", err)
 
@@ -45,7 +69,8 @@ ensure_tables(engine)
 
 
 def get_db():
-    ensure_tables(engine)
+    if not _TABLES_ENSURED:
+        ensure_tables(engine)
     db = SessionLocal()
     try:
         yield db
