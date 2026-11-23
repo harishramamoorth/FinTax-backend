@@ -1,3 +1,4 @@
+import io
 import mimetypes
 import os
 import re
@@ -6,6 +7,16 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
+
+try:
+    import pypdf  # type: ignore
+except ImportError:
+    pypdf = None
+
+try:
+    from PIL import Image  # type: ignore
+except ImportError:
+    Image = None
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -319,51 +330,50 @@ def detect_document_unrelatedness(
 
     # 1. PDF analysis
     if ext == ".pdf":
-        try:
-            import io
-            import pypdf
-            reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-            if len(reader.pages) == 0:
-                return "Please re-upload: Empty or corrupt document detected. Please upload a valid document."
-            extracted_text = ""
-            for page in reader.pages[:5]:
-                extracted_text += (page.extract_text() or "") + " "
-            cleaned_text = extracted_text.strip().lower()
+        if pypdf is not None:
+            try:
+                reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+                if len(reader.pages) == 0:
+                    return "Please re-upload: Empty or corrupt document detected. Please upload a valid document."
+                extracted_text = ""
+                for page in reader.pages[:5]:
+                    extracted_text += (page.extract_text() or "") + " "
+                cleaned_text = extracted_text.strip().lower()
 
-            # If PDF has an explicit text layer with reasonable content
-            if len(cleaned_text) > 30:
-                business_keywords = [
-                    "eur", "€", "usd", "$", "rechnung", "invoice", "beleg", "receipt", "datum", "date",
-                    "konto", "bank", "iban", "bic", "betrag", "total", "steuer", "tax", "ust", "mwst", "vat",
-                    "steuernummer", "gmbh", "ug", "ag", "lohn", "gehalt", "salary", "payroll", "sozialversicherung",
-                    "finanzamt", "bescheid", "vertrag", "contract", "handelsregister", "gesellschaft", "arbeit",
-                    "firma", "company", "mandant", "saldo", "gutschrift", "überweisung"
-                ]
-                matched = any(kw in cleaned_text for kw in business_keywords)
-                if not matched and not has_business_name_signal:
-                    return "Please re-upload: Document unreadable or mismatched. Please upload a valid business document."
-        except Exception:
-            return "Please re-upload: Could not parse document structure. Please upload a valid PDF."
+                # If PDF has an explicit text layer with reasonable content
+                if len(cleaned_text) > 30:
+                    business_keywords = [
+                        "eur", "€", "usd", "$", "rechnung", "invoice", "beleg", "receipt", "datum", "date",
+                        "konto", "bank", "iban", "bic", "betrag", "total", "steuer", "tax", "ust", "mwst", "vat",
+                        "steuernummer", "gmbh", "ug", "ag", "lohn", "gehalt", "salary", "payroll", "sozialversicherung",
+                        "finanzamt", "bescheid", "vertrag", "contract", "handelsregister", "gesellschaft", "arbeit",
+                        "firma", "company", "mandant", "saldo", "gutschrift", "überweisung"
+                    ]
+                    matched = any(kw in cleaned_text for kw in business_keywords)
+                    if not matched and not has_business_name_signal:
+                        return "Please re-upload: Document unreadable or mismatched. Please upload a valid business document."
+            except Exception:
+                if not has_business_name_signal:
+                    return "Please re-upload: Could not parse document structure. Please upload a valid PDF."
 
     # 2. Image analysis (.png, .jpg, .jpeg, .webp)
     elif ext in {".png", ".jpg", ".jpeg", ".webp"}:
-        try:
-            import io
-            from PIL import Image
-            img = Image.open(io.BytesIO(file_bytes))
-            width, height = img.size
-            if width < 150 or height < 150:
-                return "Please re-upload: Image resolution is too low for OCR. Please upload a clear photo or scan."
+        if Image is not None:
+            try:
+                img = Image.open(io.BytesIO(file_bytes))
+                width, height = img.size
+                if width < 150 or height < 150:
+                    return "Please re-upload: Image resolution is too low for OCR. Please upload a clear photo or scan."
 
-            # Check luminance of the image
-            grayscale = img.convert("L").resize((50, 50))
-            pixels = list(grayscale.getdata())
-            avg_lum = sum(pixels) / len(pixels)
-            # Very dark images are rarely paper documents
-            if avg_lum < 35 and not has_business_name_signal:
-                return "Please re-upload: Image appears too dark or unreadable for OCR. Please upload a well-lit document scan."
-        except Exception:
-            return "Please re-upload: Corrupted image file. Please upload a valid image."
+                # Check luminance of the image
+                grayscale = img.convert("L").resize((50, 50))
+                pixels = list(grayscale.getdata())
+                avg_lum = sum(pixels) / len(pixels)
+                # Very dark images are rarely paper documents
+                if avg_lum < 35 and not has_business_name_signal:
+                    return "Please re-upload: Image appears too dark or unreadable for OCR. Please upload a well-lit document scan."
+            except Exception:
+                return "Please re-upload: Corrupted image file. Please upload a valid image."
 
     return None
 
