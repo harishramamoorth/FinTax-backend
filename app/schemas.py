@@ -71,7 +71,7 @@ class ClientCreate(BaseModel):
     company_name: str
     username: str
     password: str
-    email: str
+    email: str | None = None
     advisor_id: str = "7"
     client_folder: str | None = None
     country: str = "Germany"
@@ -84,7 +84,7 @@ class ClientOut(BaseModel):
     id: UUID
     company_name: str
     username: str
-    email: str
+    email: str | None = None
     advisor_id: str
     advisor_firm: str
     client_folder: str

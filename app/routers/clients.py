@@ -58,14 +58,24 @@ def create_client(payload: ClientCreate, db: Session = Depends(get_db)):
 
     # 1. Check if username or email already exists
     clean_user = payload.username.strip().lower()
-    existing = db.query(ClientAccount).filter(
-        (ClientAccount.username.ilike(clean_user)) | (ClientAccount.email.ilike(payload.email.strip()))
-    ).first()
+    clean_email = payload.email.strip().lower() if payload.email and payload.email.strip() else None
+
+    filter_expr = ClientAccount.username.ilike(clean_user)
+    if clean_email:
+        filter_expr = filter_expr | ClientAccount.email.ilike(clean_email)
+
+    existing = db.query(ClientAccount).filter(filter_expr).first()
     if existing:
-        raise HTTPException(
-            status_code=400,
-            detail=f"A client with username '{payload.username}' or email '{payload.email}' already exists."
-        )
+        if existing.username.lower() == clean_user:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A client with username '{payload.username}' already exists."
+            )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A client with email '{payload.email}' already exists."
+            )
 
     # 2. Determine Google Drive folder name under 'clientauth'
     advisor = payload.advisor_id.strip() or "7"
@@ -102,7 +112,7 @@ def create_client(payload: ClientCreate, db: Session = Depends(get_db)):
         username=clean_user,
         password_hash=payload.password.strip(),
         company_name=payload.company_name.strip(),
-        email=payload.email.strip().lower(),
+        email=clean_email or f"{clean_user}@fintax.client",
         advisor_id=advisor,
         advisor_firm="FinTax Consulting" if advisor == "7" else f"Advisor Firm {advisor}",
         client_folder=client_folder,

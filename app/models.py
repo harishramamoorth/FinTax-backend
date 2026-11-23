@@ -1,8 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, func, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .database import Base
@@ -11,7 +10,7 @@ from .database import Base
 class DriveFile(Base):
     __tablename__ = "drive_files"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     client_folder: Mapped[str] = mapped_column(String(255))
     category: Mapped[str] = mapped_column(String(50))
     year: Mapped[int] = mapped_column(Integer)
@@ -39,11 +38,11 @@ class DriveFile(Base):
 class ClientAccount(Base):
     __tablename__ = "client_accounts"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     username: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     company_name: Mapped[str] = mapped_column(String(255))
-    email: Mapped[str] = mapped_column(String(255), index=True)
+    email: Mapped[str | None] = mapped_column(String(255), index=True, nullable=True, default=None)
     advisor_id: Mapped[str] = mapped_column(String(50), default="7")
     advisor_firm: Mapped[str] = mapped_column(String(255), default="FinTax Consulting")
     client_folder: Mapped[str] = mapped_column(String(255), unique=True, index=True)
