@@ -96,6 +96,7 @@ class ClientOut(BaseModel):
     id: UUID
     company_name: str
     username: str
+    password: str | None = None
     email: str | None = None
     advisor_id: str
     advisor_firm: str

@@ -82,11 +82,28 @@ def seed_default_client(db: Session):
         print(f"Notice during seeding: {e}")
 
 
+def _to_client_out(account: ClientAccount) -> ClientOut:
+    return ClientOut(
+        id=account.id,
+        company_name=account.company_name,
+        username=account.username,
+        password=account.password_hash,
+        email=account.email,
+        advisor_id=account.advisor_id,
+        advisor_firm=account.advisor_firm,
+        client_folder=account.client_folder,
+        country=account.country,
+        currency=account.currency,
+        created_at=account.created_at,
+        is_active=account.is_active,
+    )
+
+
 @router.get("/clients", response_model=List[ClientOut])
 def get_clients(db: Session = Depends(get_db)):
     seed_default_client(db)
     clients = db.query(ClientAccount).filter(ClientAccount.is_active == True).order_by(ClientAccount.created_at.desc()).all()
-    return clients
+    return [_to_client_out(c) for c in clients]
 
 
 @router.post("/clients", response_model=ClientOut, status_code=status.HTTP_201_CREATED)
@@ -121,7 +138,7 @@ def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: 
     if payload.client_folder and payload.client_folder.strip():
         client_folder = _clean_folder_name(payload.client_folder)
     else:
-        # Generate sequential folder: e.g. 07_003_acme
+        # Generate sequential folder: e.g. 05_004_fin
         existing_count = db.query(ClientAccount).filter(ClientAccount.advisor_id == advisor).count()
         next_seq = existing_count + 2  # 002 is haris, next is 003
         clean_slug = _clean_folder_name(payload.username)
@@ -153,7 +170,7 @@ def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: 
     db.commit()
     db.refresh(new_account)
 
-    return new_account
+    return _to_client_out(new_account)
 
 
 @router.put("/clients/{client_id}", response_model=ClientOut)
@@ -214,7 +231,7 @@ def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(g
 
     db.commit()
     db.refresh(account)
-    return account
+    return _to_client_out(account)
 
 
 @router.delete("/clients/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
