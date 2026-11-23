@@ -76,6 +76,32 @@ def seed_default_client(db: Session):
             db.add(default_client)
             db.commit()
             print("✅ Default client 07_002_haris seeded in DB.")
+
+        existing_fin = db.query(ClientAccount).filter(
+            (ClientAccount.username == "fin") | (ClientAccount.email == "fin@fintax.client") | (ClientAccount.client_folder == "07_005_fintax")
+        ).first()
+        if not existing_fin:
+            fin_client = ClientAccount(
+                username="fin",
+                password_hash="FinTax@2026",
+                company_name="Fintax",
+                email="fin@fintax.client",
+                advisor_id="5",
+                advisor_firm="Advisor Firm 5",
+                client_folder="07_005_fintax",
+                country="Germany",
+                currency="EUR",
+                is_active=True,
+            )
+            db.add(fin_client)
+            db.commit()
+            print("✅ Default client 07_005_fintax seeded in DB.")
+        else:
+            if existing_fin.company_name != "Fintax":
+                existing_fin.company_name = "Fintax"
+            if existing_fin.advisor_id != "5":
+                existing_fin.advisor_id = "5"
+            db.commit()
         _DEFAULT_CLIENT_SEEDED = True
     except Exception as e:
         db.rollback()

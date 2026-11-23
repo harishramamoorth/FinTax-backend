@@ -110,6 +110,10 @@ def get_current_client(
     if not payload:
         return None
 
+    # Admins and staff are not restricted client accounts; they can inspect any client folder
+    if payload.get("role") in ["admin", "staff", "advisor", "manager"]:
+        return None
+
     sub_id = payload.get("sub")
     client = None
     if sub_id:

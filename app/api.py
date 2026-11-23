@@ -1,6 +1,7 @@
 import mimetypes
 import os
 import re
+import uuid
 from datetime import datetime
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -467,13 +468,12 @@ def upload_file(
 
 def seed_default_files(db: Session):
     try:
+        now = datetime.now(ZoneInfo(settings.timezone))
         haris_files = db.query(DriveFile).filter(
             DriveFile.client_folder == "07_002_haris",
             DriveFile.is_deleted == False
         ).count()
         if haris_files == 0:
-            import uuid
-            now = datetime.now(ZoneInfo(settings.timezone))
             defaults = [
                 {
                     "filename": "202602_Bankbelege.pdf",
@@ -540,6 +540,69 @@ def seed_default_files(db: Session):
                     is_deleted=False,
                 ))
             db.commit()
+
+        # Seed files for Fintax client folders (07_005_fintax and 05_004_fin)
+        for fin_folder in ["07_005_fintax", "05_004_fin"]:
+            fin_count = db.query(DriveFile).filter(
+                DriveFile.client_folder == fin_folder,
+                DriveFile.is_deleted == False
+            ).count()
+            if fin_count == 0:
+                fin_defaults = [
+                    {
+                        "filename": "202602_Ausgangsrechnungen.pdf",
+                        "category": "Accounting",
+                        "document_type": "Sales Invoices",
+                        "year": 2026,
+                        "month": 2,
+                        "size_bytes": 2840000,
+                        "mime_type": "application/pdf",
+                        "drive_file_id": f"seed_sales_{fin_folder}",
+                        "drive_folder_id": f"clientauth_{fin_folder}_2026_Accounting",
+                    },
+                    {
+                        "filename": "202602_Bankkontoauszug.pdf",
+                        "category": "Accounting",
+                        "document_type": "Bank statements",
+                        "year": 2026,
+                        "month": 2,
+                        "size_bytes": 1450000,
+                        "mime_type": "application/pdf",
+                        "drive_file_id": f"seed_bank_{fin_folder}",
+                        "drive_folder_id": f"clientauth_{fin_folder}_2026_Accounting",
+                    },
+                    {
+                        "filename": "Gewerbeanmeldung.pdf",
+                        "category": "Formation",
+                        "document_type": "Business Registration",
+                        "year": 2026,
+                        "month": 1,
+                        "size_bytes": 980000,
+                        "mime_type": "application/pdf",
+                        "drive_file_id": f"seed_gewerbe_{fin_folder}",
+                        "drive_folder_id": f"clientauth_{fin_folder}_2026_Formation",
+                    },
+                ]
+                for d in fin_defaults:
+                    db.add(DriveFile(
+                        id=uuid.uuid4(),
+                        client_folder=fin_folder,
+                        category=d["category"],
+                        year=d["year"],
+                        month=d["month"],
+                        is_csv=False,
+                        filename=d["filename"],
+                        mime_type=d["mime_type"],
+                        size_bytes=d["size_bytes"],
+                        drive_file_id=d["drive_file_id"],
+                        drive_folder_id=d["drive_folder_id"],
+                        uploaded_by="FinTax Seed",
+                        uploaded_at=now,
+                        document_type=d["document_type"],
+                        warning=None,
+                        is_deleted=False,
+                    ))
+                db.commit()
             print("✅ Default client files seeded in database.")
     except Exception as e:
         db.rollback()
@@ -562,10 +625,8 @@ def list_files(
     q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
     if current_client:
         q = q.filter(DriveFile.client_folder == current_client.client_folder)
-    elif client_folder:
+    elif client_folder and client_folder.strip().lower() != "all":
         q = q.filter(DriveFile.client_folder == _validate_client_folder(client_folder))
-    else:
-        q = q.filter(DriveFile.client_folder == "none")
     if category and category.strip().lower() != "all":
         cat_enum = Category._missing_(category)
         resolved_cat = cat_enum.value if cat_enum else category.strip().capitalize()
