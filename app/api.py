@@ -383,8 +383,12 @@ def upload_file(
 ):
     if current_client:
         client_folder = current_client.client_folder
+        if not uploaded_by:
+            uploaded_by = current_client.username or current_client.company_name or "client"
     else:
         _validate_client_folder(client_folder)
+        if not uploaded_by:
+            uploaded_by = "client"
 
     filename = os.path.basename(file.filename or "").strip()
     if not filename:
@@ -469,79 +473,10 @@ def upload_file(
 def seed_default_files(db: Session):
     try:
         now = datetime.now(ZoneInfo(settings.timezone))
-        haris_files = db.query(DriveFile).filter(
-            DriveFile.client_folder == "07_002_haris",
-            DriveFile.is_deleted == False
-        ).count()
-        if haris_files == 0:
-            defaults = [
-                {
-                    "filename": "202602_Bankbelege.pdf",
-                    "category": "Accounting",
-                    "document_type": "Bank statements",
-                    "year": 2026,
-                    "month": 2,
-                    "size_bytes": 16015200,
-                    "mime_type": "application/pdf",
-                    "drive_file_id": "seed_bank_202602",
-                    "drive_folder_id": "clientauth_07_002_haris_2026_Accounting",
-                },
-                {
-                    "filename": "202602_Kassenbelege.pdf",
-                    "category": "Accounting",
-                    "document_type": "Cash Statement",
-                    "year": 2026,
-                    "month": 2,
-                    "size_bytes": 4390700,
-                    "mime_type": "application/pdf",
-                    "drive_file_id": "seed_kasse_202602",
-                    "drive_folder_id": "clientauth_07_002_haris_2026_Accounting",
-                },
-                {
-                    "filename": "Kontoauszüge.PDF",
-                    "category": "Accounting",
-                    "document_type": "Bank statements",
-                    "year": 2026,
-                    "month": 2,
-                    "size_bytes": 845200,
-                    "mime_type": "application/pdf",
-                    "drive_file_id": "seed_kontoauszug",
-                    "drive_folder_id": "clientauth_07_002_haris_2026_Accounting",
-                },
-                {
-                    "filename": "Handelsregisterauszug.pdf",
-                    "category": "Formation",
-                    "document_type": "Commercial Register",
-                    "year": 2026,
-                    "month": 1,
-                    "size_bytes": 1245000,
-                    "mime_type": "application/pdf",
-                    "drive_file_id": "seed_handelsregister",
-                    "drive_folder_id": "clientauth_07_002_haris_2026_Formation",
-                },
-            ]
-            for d in defaults:
-                db.add(DriveFile(
-                    id=uuid.uuid4(),
-                    client_folder="07_002_haris",
-                    category=d["category"],
-                    year=d["year"],
-                    month=d["month"],
-                    is_csv=False,
-                    filename=d["filename"],
-                    mime_type=d["mime_type"],
-                    size_bytes=d["size_bytes"],
-                    drive_file_id=d["drive_file_id"],
-                    drive_folder_id=d["drive_folder_id"],
-                    uploaded_by="FinTax Seed",
-                    uploaded_at=now,
-                    document_type=d["document_type"],
-                    warning=None,
-                    is_deleted=False,
-                ))
-            db.commit()
+        # Note: Do not auto-seed fake mock files into active client folders like 07_002_haris.
+        # Authenticated clients must strictly view their own uploaded records.
 
-        # Seed files for Fintax client folders (07_005_fintax and 05_004_fin)
+        # Seed initial sample files for demo Fintax client folders only if completely empty
         for fin_folder in ["07_005_fintax", "05_004_fin"]:
             fin_count = db.query(DriveFile).filter(
                 DriveFile.client_folder == fin_folder,
@@ -625,6 +560,8 @@ def list_files(
     q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
     if current_client:
         q = q.filter(DriveFile.client_folder == current_client.client_folder)
+        # Authenticated clients strictly view their own uploaded files (exclude seeded mock files)
+        q = q.filter(DriveFile.uploaded_by != "FinTax Seed")
     elif client_folder and client_folder.strip().lower() != "all":
         q = q.filter(DriveFile.client_folder == _validate_client_folder(client_folder))
     if category and category.strip().lower() != "all":
@@ -633,10 +570,13 @@ def list_files(
         q = q.filter(DriveFile.category == resolved_cat)
     if year:
         q = q.filter(DriveFile.year == year)
-    if month:
+    if isinstance(month, int):
         q = q.filter(DriveFile.month == month)
     if is_csv is not None:
         q = q.filter(DriveFile.is_csv.is_(is_csv))
+    elif current_client:
+        # Client vault listings default to uploaded document files (not background CSV export artifacts)
+        q = q.filter(DriveFile.is_csv.is_(False))
 
     total = q.count()
     items = (
