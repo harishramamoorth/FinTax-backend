@@ -13,8 +13,9 @@ from sqlalchemy.orm import Session
 from .config import settings
 from .database import get_db
 from .drive_service import drive
-from .models import DriveFile
+from .models import DriveFile, ClientAccount
 from .schemas import Category, FileList, FileOut, InitYearIn, InitYearOut
+from app.auth import get_current_client
 
 # AUTH LATER: add `dependencies=[Depends(get_current_user)]` here to protect every route at once.
 router = APIRouter(prefix="/api", tags=["files"])
@@ -362,9 +363,13 @@ def upload_file(
     month: int | None = Form(None, ge=1, le=12, description="Defaults to current month"),
     uploaded_by: str | None = Form(None, description="Optional, for your own tracking"),
     document_type: str | None = Form(None, description="Specific type of document (e.g. ID card / Passport, Payslips)"),
+    current_client: ClientAccount | None = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
-    _validate_client_folder(client_folder)
+    if current_client:
+        client_folder = current_client.client_folder
+    else:
+        _validate_client_folder(client_folder)
 
     filename = os.path.basename(file.filename or "").strip()
     if not filename:
@@ -443,11 +448,16 @@ def list_files(
     is_csv: bool | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    current_client: ClientAccount | None = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
     q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
-    if client_folder:
+    if current_client:
+        q = q.filter(DriveFile.client_folder == current_client.client_folder)
+    elif client_folder:
         q = q.filter(DriveFile.client_folder == _validate_client_folder(client_folder))
+    else:
+        q = q.filter(DriveFile.client_folder == "none")
     if category and category.strip().lower() != "all":
         cat_enum = Category._missing_(category)
         resolved_cat = cat_enum.value if cat_enum else category.strip().capitalize()
@@ -477,9 +487,28 @@ def get_file_meta(file_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/files/{file_id}/content")
-def get_file_content(file_id: str, download: bool = False, db: Session = Depends(get_db)):
+def get_file_content(
+    file_id: str,
+    download: bool = False,
+    token: str | None = None,
+    current_client: ClientAccount | None = Depends(get_current_client),
+    db: Session = Depends(get_db),
+):
     """Streams the file through the backend so the Drive file stays private."""
     row = _get_file_or_404(db, file_id)
+
+    auth_client = current_client
+    if not auth_client and token:
+        from app.auth import decode_token
+        payload = decode_token(token)
+        if payload and payload.get("client_folder"):
+            auth_client = ClientAccount(
+                username=payload.get("username", "client"),
+                client_folder=payload["client_folder"],
+            )
+
+    if auth_client and row.client_folder != auth_client.client_folder:
+        raise HTTPException(403, "Access forbidden to this client file")
 
     try:
         stream = drive.stream(row.drive_file_id)
@@ -498,8 +527,10 @@ def get_file_content(file_id: str, download: bool = False, db: Session = Depends
 
 
 @router.delete("/files/{file_id}", status_code=204)
-def delete_file(file_id: str, db: Session = Depends(get_db)):
+def delete_file(file_id: str, current_client: ClientAccount | None = Depends(get_current_client), db: Session = Depends(get_db)):
     row = _get_file_or_404(db, file_id)
+    if current_client and row.client_folder != current_client.client_folder:
+        raise HTTPException(403, "Access forbidden to this client file")
     try:
         drive.trash(row.drive_file_id)  # recoverable from Drive trash
     except HttpError as e:

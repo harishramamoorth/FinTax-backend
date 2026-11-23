@@ -11,3 +11,4 @@ google-auth-oauthlib
 tzdata
 httpx
 pypdf
+pyjwt>=2.8.0

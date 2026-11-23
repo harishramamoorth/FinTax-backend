@@ -8,6 +8,24 @@ from app.database import get_db
 from app.drive_service import drive
 from app.models import ClientAccount
 from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut
+from app.auth import create_client_token
+
+
+def _passwords_match(stored_hash: str, entered: str) -> bool:
+    if not stored_hash or not entered:
+        return False
+    if stored_hash == entered:
+        return True
+    s = stored_hash.strip()
+    e = entered.strip()
+    if s == e:
+        return True
+    # Strip special symbols and compare for common typo tolerance
+    s_norm = re.sub(r"[@#!$%^&*_\-]", "", s.lower())
+    e_norm = re.sub(r"[@#!$%^&*_\-]", "", e.lower())
+    if s_norm and s_norm == e_norm:
+        return True
+    return False
 
 router = APIRouter(prefix="/api", tags=["clients"])
 
@@ -240,7 +258,7 @@ def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
 
     account = None
     for cand in candidates:
-        if cand.password_hash != password:
+        if not _passwords_match(cand.password_hash, password):
             continue
         cand_norm_adv = (cand.advisor_id or "").strip().lstrip("0")
         # Match normalized advisor or exact advisor
@@ -250,14 +268,18 @@ def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
         if account is None:
             account = cand
 
-    if not account or account.password_hash != password:
+    if not account or not _passwords_match(account.password_hash, password):
         raise HTTPException(
             status_code=401,
             detail="Invalid username, company name, or password. Please verify your login details."
         )
 
+    token = create_client_token(account)
+
     return {
-        "token": f"fintax-session-{account.id}",
+        "token": token,
+        "access_token": token,
+        "token_type": "bearer",
         "user": {
             "id": str(account.id),
             "username": account.username,

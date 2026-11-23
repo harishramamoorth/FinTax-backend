@@ -30,7 +30,19 @@ class Base(DeclarativeBase):
     pass
 
 
+def ensure_tables(eng=None):
+    try:
+        from . import models  # noqa: F401 - registers models
+        Base.metadata.create_all(bind=eng or engine)
+    except Exception as err:
+        logger.warning("Table verification notice: %s", err)
+
+
+ensure_tables(engine)
+
+
 def get_db():
+    ensure_tables(engine)
     db = SessionLocal()
     try:
         yield db
