@@ -560,8 +560,6 @@ def list_files(
     q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
     if current_client:
         q = q.filter(DriveFile.client_folder == current_client.client_folder)
-        # Authenticated clients strictly view their own uploaded files (exclude seeded mock files)
-        q = q.filter(DriveFile.uploaded_by != "FinTax Seed")
     elif client_folder and client_folder.strip().lower() != "all":
         q = q.filter(DriveFile.client_folder == _validate_client_folder(client_folder))
     if category and category.strip().lower() != "all":
