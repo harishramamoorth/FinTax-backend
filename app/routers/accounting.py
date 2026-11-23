@@ -20,7 +20,7 @@ from app.services.accounting import (
 
 router = APIRouter(prefix="/api/accounting", tags=["accounting"])
 
-BASE_STORAGE = Path(r"c:\Users\haris\OneDrive\Pictures\Desktop\project\Fintax.3\FinTax-AI-Agent-frontend\backend\storage\accounting")
+BASE_STORAGE = Path(__file__).resolve().parent.parent.parent / "storage" / "accounting"
 
 @router.post("/upload")
 async def upload_and_process_accounting_document(

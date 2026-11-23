@@ -1,9 +1,13 @@
 import io
+import json
+import logging
 import socket
 import threading
+from pathlib import Path
 from typing import BinaryIO, Iterator
 
-socket.setdefaulttimeout(30)
+# Fast 10s socket timeout so slow/stalled Drive queries fail quickly and don't hang requests
+socket.setdefaulttimeout(10)
 
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
@@ -12,17 +16,46 @@ from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 from .config import settings
 
+logger = logging.getLogger("fintax.drive")
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 FOLDER_MIME = "application/vnd.google-apps.folder"
 CATEGORIES = ["Payroll", "Accounting", "Correspondence", "Formation"]
+
+CACHE_FILE = Path(__file__).resolve().parent.parent / "storage" / "drive_folder_cache.json"
 
 
 class DriveService:
     def __init__(self) -> None:
         self._creds = self._build_creds()
         self._cache: dict[tuple[str, str], str] = {}  # (parent_id, name) -> folder_id
+        self._path_cache: dict[str, str] = {}         # "part1/part2/..." -> folder_id
         self._lock = threading.Lock()
         self._upload_slots = threading.BoundedSemaphore(5)  # max 5 parallel uploads
+        self._load_cache()
+
+    def _load_cache(self) -> None:
+        try:
+            if CACHE_FILE.exists():
+                data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+                for k, v in data.get("folders", {}).items():
+                    if ":" in k:
+                        parent_id, name = k.split(":", 1)
+                        self._cache[(parent_id, name)] = v
+                self._path_cache = data.get("paths", {})
+        except Exception as e:
+            logger.warning(f"Could not load drive folder cache: {e}")
+
+    def _save_cache(self) -> None:
+        try:
+            CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            serializable_folders = {f"{k[0]}:{k[1]}": v for k, v in self._cache.items()}
+            payload = {
+                "folders": serializable_folders,
+                "paths": self._path_cache,
+            }
+            CACHE_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"Could not persist drive folder cache: {e}")
 
     @staticmethod
     def _build_creds():
@@ -30,10 +63,10 @@ class DriveService:
         if settings.google_refresh_token:
             return Credentials(
                 token=None,
-                refresh_token=settings.google_refresh_token,
+                refresh_token=settings.google_refresh_token.strip(),
                 token_uri="https://oauth2.googleapis.com/token",
-                client_id=settings.google_client_id,
-                client_secret=settings.google_client_secret,
+                client_id=settings.google_client_id.strip() if settings.google_client_id else None,
+                client_secret=settings.google_client_secret.strip() if settings.google_client_secret else None,
                 scopes=SCOPES,
             )
         if settings.google_service_account_file:
@@ -60,7 +93,7 @@ class DriveService:
         res = svc.files().list(
             q=q, fields="files(id)", pageSize=1,
             supportsAllDrives=True, includeItemsFromAllDrives=True,
-        ).execute(num_retries=5)
+        ).execute(num_retries=2)
         files = res.get("files", [])
 
         if files:
@@ -69,18 +102,28 @@ class DriveService:
             folder_id = svc.files().create(
                 body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
                 fields="id", supportsAllDrives=True,
-            ).execute(num_retries=5)["id"]
+            ).execute(num_retries=2)["id"]
 
         self._cache[key] = folder_id
         return folder_id
 
     def ensure_path(self, parts: list[str]) -> str:
-        """Create/find root/<parts...> and return the last folder's ID."""
+        """Create/find root/<parts...> and return the last folder's ID with 0ms cache lookups."""
+        path_key = "/".join(parts)
+        if path_key in self._path_cache:
+            return self._path_cache[path_key]
+
         svc = self._svc()
         with self._lock:  # prevents duplicate folders from concurrent uploads
+            if path_key in self._path_cache:
+                return self._path_cache[path_key]
+
             parent = settings.drive_root_folder_id
             for part in parts:
                 parent = self._get_or_create_folder(svc, part, parent)
+
+            self._path_cache[path_key] = parent
+            self._save_cache()
             return parent
 
     def init_year(self, client_folder: str, year: int) -> int:
@@ -108,7 +151,7 @@ class DriveService:
             created = self._svc().files().create(
                 body={"name": filename, "parents": [folder_id]},
                 media_body=media, fields="id", supportsAllDrives=True,
-            ).execute(num_retries=5)
+            ).execute(num_retries=2)
         return created["id"]
 
     def stream(self, drive_file_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:

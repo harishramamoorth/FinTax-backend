@@ -3,6 +3,7 @@ import os
 import re
 import uuid
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -420,28 +421,31 @@ def upload_file(
         month = month or now.month
         path_parts = ["clientauth", client_folder, str(year), category.value, f"{month:02d}"]
 
+    # 1. Save local copy so viewing/downloading in app is always instantaneous
+    storage_dir = Path(__file__).resolve().parent.parent / "storage" / category.value.lower() / client_folder
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    file_uuid = uuid.uuid4()
+    local_name = f"{file_uuid.hex[:8]}_{filename}"
+    local_file_path = storage_dir / local_name
+    local_file_path.write_bytes(file_bytes)
+
+    # 2. Upload synchronously and directly to Google Drive so files appear in Google Drive reliably
     folder_id = ""
     drive_file_id = ""
     try:
         folder_id = drive.ensure_path(path_parts)
+        file.file.seek(0)
         drive_file_id = drive.upload(folder_id, filename, file.file, mime, size)
+        print(f"✅ Google Drive upload complete: {filename} -> folder {folder_id}, file ID {drive_file_id}")
     except Exception as drive_err:
-        print(f"Notice: Google Drive upload fallback for {filename}: {drive_err}")
-        import uuid
-        from pathlib import Path
-        storage_dir = Path(__file__).resolve().parent.parent / "storage" / category.value.lower() / client_folder
-        storage_dir.mkdir(parents=True, exist_ok=True)
-        local_name = f"{uuid.uuid4().hex[:8]}_{filename}"
-        local_file_path = storage_dir / local_name
-        local_file_path.write_bytes(file_bytes)
+        print(f"Notice: Google Drive upload error for {filename}: {drive_err}")
         folder_id = f"local_{client_folder}"
         drive_file_id = f"local_{local_name}"
 
     warning = detect_document_unrelatedness(filename, category, file_bytes, document_type=document_type)
 
-    import uuid
     row = DriveFile(
-        id=uuid.uuid4(),
+        id=file_uuid,
         client_folder=client_folder, category=category.value, year=year,
         month=None if is_csv else month, is_csv=is_csv,
         filename=filename, mime_type=mime, size_bytes=size,
@@ -453,13 +457,9 @@ def upload_file(
     try:
         db.add(row)
         db.commit()
+        db.refresh(row)
     except Exception:
         db.rollback()
-        if not drive_file_id.startswith("local_"):
-            try:
-                drive.trash(drive_file_id)
-            except Exception:
-                pass
         raise HTTPException(500, "Failed to save file record")
 
     if background_tasks and category.value == "Accounting" and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg")):
@@ -470,7 +470,13 @@ def upload_file(
     return row
 
 
+_DEFAULT_FILES_SEEDED = False
+
+
 def seed_default_files(db: Session):
+    global _DEFAULT_FILES_SEEDED
+    if _DEFAULT_FILES_SEEDED:
+        return
     try:
         now = datetime.now(ZoneInfo(settings.timezone))
         # Note: Do not auto-seed fake mock files into active client folders like 07_002_haris.
@@ -539,6 +545,7 @@ def seed_default_files(db: Session):
                     ))
                 db.commit()
             print("✅ Default client files seeded in database.")
+        _DEFAULT_FILES_SEEDED = True
     except Exception as e:
         db.rollback()
         print(f"Notice during default file seeding: {e}")
@@ -624,16 +631,26 @@ def get_file_content(
         "Cache-Control": "private, max-age=300",
     }
 
+    from pathlib import Path
+    storage_root = Path(__file__).resolve().parent.parent / "storage"
+
+    # Fast 0ms local storage streaming: check local storage first before hitting Google Drive
     if row.drive_file_id.startswith("local_"):
         local_name = row.drive_file_id[6:]
-        from pathlib import Path
-        local_path = Path(__file__).resolve().parent.parent / "storage" / row.category.lower() / row.client_folder / local_name
+        local_path = storage_root / row.category.lower() / row.client_folder / local_name
         if not local_path.exists():
-            found = list((Path(__file__).resolve().parent.parent / "storage").rglob(local_name))
+            found = list(storage_root.rglob(local_name))
             if found:
                 local_path = found[0]
         if local_path.exists():
             return StreamingResponse(open(local_path, "rb"), media_type=row.mime_type, headers=headers)
+    else:
+        # Check if local storage copy exists for this client and filename
+        folder_check = storage_root / row.category.lower() / row.client_folder
+        if folder_check.exists():
+            found = list(folder_check.glob(f"*_{row.filename}"))
+            if found and found[0].exists():
+                return StreamingResponse(open(found[0], "rb"), media_type=row.mime_type, headers=headers)
 
     try:
         stream = drive.stream(row.drive_file_id)
