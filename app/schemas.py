@@ -78,6 +78,18 @@ class ClientCreate(BaseModel):
     currency: str = "EUR"
 
 
+class ClientUpdate(BaseModel):
+    company_name: str | None = None
+    username: str | None = None
+    password: str | None = None
+    email: str | None = None
+    advisor_id: str | None = None
+    client_folder: str | None = None
+    country: str | None = None
+    currency: str | None = None
+    is_active: bool | None = None
+
+
 class ClientOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

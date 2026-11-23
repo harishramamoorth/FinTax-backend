@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.drive_service import drive
 from app.models import ClientAccount
-from app.schemas import ClientCreate, ClientOut, ClientLoginIn, ClientLoginOut
+from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut
 
 router = APIRouter(prefix="/api", tags=["clients"])
 
@@ -20,6 +20,12 @@ def _clean_folder_name(raw: str) -> str:
 
 def seed_default_client(db: Session):
     """Seed the default client 07_002_haris if not present."""
+    from app.database import Base, engine
+    try:
+        Base.metadata.create_all(bind=engine)
+    except Exception:
+        pass
+
     existing = db.query(ClientAccount).filter(
         (ClientAccount.username == "clientdemo") | (ClientAccount.client_folder == "07_002_haris")
     ).first()
@@ -128,25 +134,126 @@ def create_client(payload: ClientCreate, db: Session = Depends(get_db)):
     return new_account
 
 
+@router.put("/clients/{client_id}", response_model=ClientOut)
+def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(get_db)):
+    seed_default_client(db)
+
+    account = None
+    try:
+        val_uuid = uuid.UUID(client_id)
+        account = db.query(ClientAccount).filter(ClientAccount.id == val_uuid).first()
+    except Exception:
+        pass
+
+    if not account:
+        account = db.query(ClientAccount).filter(
+            (ClientAccount.username == client_id) |
+            (ClientAccount.client_folder == client_id) |
+            (ClientAccount.company_name == client_id)
+        ).first()
+
+    if not account:
+        raise HTTPException(status_code=404, detail="Client account not found")
+
+    if payload.company_name is not None and payload.company_name.strip():
+        account.company_name = payload.company_name.strip()
+    if payload.username is not None and payload.username.strip():
+        clean_user = payload.username.strip().lower()
+        dup = db.query(ClientAccount).filter(ClientAccount.username == clean_user, ClientAccount.id != account.id).first()
+        if dup:
+            raise HTTPException(status_code=400, detail=f"Username '{clean_user}' is already taken.")
+        account.username = clean_user
+    if payload.password is not None and payload.password.strip():
+        account.password_hash = payload.password.strip()
+    if payload.email is not None:
+        account.email = payload.email.strip().lower() if payload.email.strip() else None
+    if payload.advisor_id is not None and payload.advisor_id.strip():
+        account.advisor_id = payload.advisor_id.strip()
+        account.advisor_firm = "FinTax Consulting" if account.advisor_id == "7" else f"Advisor Firm {account.advisor_id}"
+    if payload.client_folder is not None and payload.client_folder.strip():
+        clean_folder = _clean_folder_name(payload.client_folder)
+        if clean_folder != account.client_folder:
+            dup_f = db.query(ClientAccount).filter(ClientAccount.client_folder == clean_folder, ClientAccount.id != account.id).first()
+            if dup_f:
+                raise HTTPException(status_code=400, detail=f"Drive folder '{clean_folder}' is already assigned.")
+            account.client_folder = clean_folder
+            try:
+                drive.ensure_path(["clientauth", clean_folder])
+                for cat in ["Formation", "Payroll", "Accounting", "Correspondence"]:
+                    drive.ensure_path(["clientauth", clean_folder, "2026", cat])
+            except Exception as e:
+                print(f"Notice during folder update: {e}")
+    if payload.country is not None:
+        account.country = payload.country.strip() or "Germany"
+    if payload.currency is not None:
+        account.currency = payload.currency.strip() or "EUR"
+    if payload.is_active is not None:
+        account.is_active = payload.is_active
+
+    db.commit()
+    db.refresh(account)
+    return account
+
+
+@router.delete("/clients/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_client(client_id: str, db: Session = Depends(get_db)):
+    account = None
+    try:
+        val_uuid = uuid.UUID(client_id)
+        account = db.query(ClientAccount).filter(ClientAccount.id == val_uuid).first()
+    except Exception:
+        pass
+
+    if not account:
+        account = db.query(ClientAccount).filter(
+            (ClientAccount.username == client_id) |
+            (ClientAccount.client_folder == client_id) |
+            (ClientAccount.company_name == client_id)
+        ).first()
+
+    if account:
+        account.is_active = False
+        db.commit()
+    return None
+
+
 @router.post("/auth/client-login", response_model=ClientLoginOut)
 def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
     seed_default_client(db)
 
-    adv_id = credentials.advisor_id.strip()
+    adv_id = credentials.advisor_id.strip() if credentials.advisor_id else ""
     user_val = credentials.username.strip().lower()
     password = credentials.password.strip()
 
-    # Find client by advisor_id + (username or email or company)
-    account = db.query(ClientAccount).filter(
-        ClientAccount.advisor_id == adv_id,
+    # Normalized advisor prefix (e.g. "5" -> "5", "05" -> "5")
+    norm_adv = adv_id.lstrip("0") if adv_id else ""
+
+    # Search for all matching active candidate accounts
+    candidates = db.query(ClientAccount).filter(
         ClientAccount.is_active == True,
-        (ClientAccount.username.ilike(user_val) | ClientAccount.email.ilike(user_val) | ClientAccount.company_name.ilike(user_val))
-    ).first()
+        (
+            ClientAccount.username.ilike(user_val) |
+            ClientAccount.email.ilike(user_val) |
+            ClientAccount.company_name.ilike(user_val)
+        )
+    ).all()
+
+    account = None
+    for cand in candidates:
+        if cand.password_hash != password:
+            continue
+        cand_norm_adv = (cand.advisor_id or "").strip().lstrip("0")
+        # Match normalized advisor or exact advisor
+        if not norm_adv or cand_norm_adv == norm_adv or cand.advisor_id == adv_id:
+            account = cand
+            break
+        if account is None:
+            account = cand
 
     if not account or account.password_hash != password:
         raise HTTPException(
             status_code=401,
-            detail="Invalid Advisor ID, username, or password. Please verify your login details."
+            detail="Invalid username, company name, or password. Please verify your login details."
         )
 
     return {
@@ -156,7 +263,7 @@ def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
             "username": account.username,
             "name": account.company_name,
             "company": account.company_name,
-            "email": account.email,
+            "email": account.email or f"{account.username}@fintax.client",
             "advisorId": account.advisor_id,
             "advisorFirm": account.advisor_firm,
             "clientFolder": account.client_folder,
@@ -164,13 +271,3 @@ def client_login(credentials: ClientLoginIn, db: Session = Depends(get_db)):
             "currency": account.currency,
         }
     }
-
-
-@router.delete("/clients/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_client(client_id: uuid.UUID, db: Session = Depends(get_db)):
-    account = db.get(ClientAccount, client_id)
-    if not account:
-        raise HTTPException(status_code=404, detail="Client not found")
-    account.is_active = False
-    db.commit()
-    return None
