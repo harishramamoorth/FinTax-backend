@@ -1,9 +1,17 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-import jwt
+try:
+    import jwt
+except ImportError:
+    jwt = None
+
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
@@ -17,6 +25,47 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_DAYS = 30
 
 security = HTTPBearer(auto_error=False)
+
+
+def _b64encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
+
+
+def _b64decode(s: str) -> bytes:
+    padding = 4 - (len(s) % 4)
+    if padding < 4:
+        s += "=" * padding
+    return base64.urlsafe_b64decode(s)
+
+
+def _fallback_encode(payload: dict) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    h_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    p_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    h_b64 = _b64encode(h_bytes)
+    p_b64 = _b64encode(p_bytes)
+    sig_input = f"{h_b64}.{p_b64}".encode("utf-8")
+    sig = hmac.new(JWT_SECRET.encode("utf-8"), sig_input, hashlib.sha256).digest()
+    return f"{h_b64}.{p_b64}.{_b64encode(sig)}"
+
+
+def _fallback_decode(token: str) -> Optional[dict]:
+    try:
+        parts = token.strip().split(".")
+        if len(parts) != 3:
+            return None
+        h_b64, p_b64, s_b64 = parts
+        sig_input = f"{h_b64}.{p_b64}".encode("utf-8")
+        expected_sig = hmac.new(JWT_SECRET.encode("utf-8"), sig_input, hashlib.sha256).digest()
+        actual_sig = _b64decode(s_b64)
+        if not hmac.compare_digest(expected_sig, actual_sig):
+            return None
+        payload = json.loads(_b64decode(p_b64).decode("utf-8"))
+        if "exp" in payload and payload["exp"] < int(datetime.now(timezone.utc).timestamp()):
+            return None
+        return payload
+    except Exception:
+        return None
 
 
 def create_client_token(client: ClientAccount) -> str:
@@ -33,15 +82,19 @@ def create_client_token(client: ClientAccount) -> str:
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(days=JWT_EXPIRE_DAYS)).timestamp()),
     }
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    if jwt is not None:
+        return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return _fallback_encode(payload)
 
 
 def decode_token(token: str) -> Optional[dict]:
     """Verify and decode a JWT token, returning None if expired or invalid."""
-    try:
-        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-    except Exception:
-        return None
+    if jwt is not None:
+        try:
+            return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        except Exception:
+            return None
+    return _fallback_decode(token)
 
 
 def get_current_client(
