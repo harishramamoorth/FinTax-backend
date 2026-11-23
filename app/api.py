@@ -437,7 +437,7 @@ def upload_file(
 @router.get("/files", response_model=FileList)
 def list_files(
     client_folder: str | None = None,
-    category: Category | None = None,
+    category: str | None = None,
     year: int | None = None,
     month: int | None = Query(None, ge=1, le=12),
     is_csv: bool | None = None,
@@ -448,8 +448,10 @@ def list_files(
     q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
     if client_folder:
         q = q.filter(DriveFile.client_folder == _validate_client_folder(client_folder))
-    if category:
-        q = q.filter(DriveFile.category == category.value)
+    if category and category.strip().lower() != "all":
+        cat_enum = Category._missing_(category)
+        resolved_cat = cat_enum.value if cat_enum else category.strip().capitalize()
+        q = q.filter(DriveFile.category == resolved_cat)
     if year:
         q = q.filter(DriveFile.year == year)
     if month:

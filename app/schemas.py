@@ -65,3 +65,41 @@ class InitYearOut(BaseModel):
     client_folder: str
     year: int
     folders_ready: int
+
+
+class ClientCreate(BaseModel):
+    company_name: str
+    username: str
+    password: str
+    email: str
+    advisor_id: str = "7"
+    client_folder: str | None = None
+    country: str = "Germany"
+    currency: str = "EUR"
+
+
+class ClientOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    company_name: str
+    username: str
+    email: str
+    advisor_id: str
+    advisor_firm: str
+    client_folder: str
+    country: str
+    currency: str
+    created_at: datetime
+    is_active: bool
+
+
+class ClientLoginIn(BaseModel):
+    advisor_id: str
+    username: str
+    password: str
+
+
+class ClientLoginOut(BaseModel):
+    token: str
+    user: dict

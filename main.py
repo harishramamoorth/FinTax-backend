@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.database import Base, engine, get_db
 from app import api
-from app.routers import accounting
+from app.routers import accounting, clients
 
 app = FastAPI(title="Drive Document API")
 
@@ -29,6 +29,7 @@ except Exception as e:
 
 app.include_router(api.router)
 app.include_router(accounting.router)
+app.include_router(clients.router)
 
 # Support direct delete endpoint /files/{file_id} without /api prefix
 @app.delete("/files/{file_id}", status_code=204)
