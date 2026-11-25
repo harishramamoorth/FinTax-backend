@@ -1,10 +1,12 @@
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Header, Query, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.database import Base, engine, get_db
 from app import api
 from app.routers import accounting, clients
+from app.auth import get_current_client, security
 
 app = FastAPI(title="Drive Document API")
 
@@ -41,5 +43,19 @@ app.include_router(clients.router)
 
 # Support direct delete endpoint /files/{file_id} without /api prefix
 @app.delete("/files/{file_id}", status_code=204)
-def delete_file_no_prefix(file_id: str, db: Session = Depends(get_db)):
-    return api.delete_file(file_id=file_id, db=db)
+def delete_file_no_prefix(
+    file_id: str,
+    current_client: api.ClientAccount | None = Depends(get_current_client),
+    credentials: HTTPAuthorizationCredentials | None = Security(security),
+    x_user_role: str | None = Header(None, alias="x-user-role"),
+    role: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    return api.delete_file(
+        file_id=file_id,
+        current_client=current_client,
+        credentials=credentials,
+        x_user_role=x_user_role,
+        role=role,
+        db=db,
+    )

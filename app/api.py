@@ -3,7 +3,7 @@ import mimetypes
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -18,8 +18,9 @@ try:
 except ImportError:
     Image = None
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Security, UploadFile, Response
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from googleapiclient.errors import HttpError
 from sqlalchemy.orm import Session
 
@@ -28,7 +29,7 @@ from .database import get_db
 from .drive_service import drive
 from .models import DriveFile, ClientAccount
 from .schemas import Category, FileList, FileOut, InitYearIn, InitYearOut
-from app.auth import get_current_client
+from app.auth import get_current_client, security, decode_token
 
 # AUTH LATER: add `dependencies=[Depends(get_current_user)]` here to protect every route at once.
 router = APIRouter(prefix="/api", tags=["files"])
@@ -277,6 +278,15 @@ def detect_document_unrelatedness(
     document_type: str | None = None,
 ) -> str | None:
     """Inspects whether an uploaded file appears unrelated, unreadable, or mismatched to the chosen area/document type."""
+    # 0. Quality, blurriness, and size limits assessment
+    try:
+        from app.services.paddle_ocr_service import assess_document_quality
+        is_ok, quality_warning, _ = assess_document_quality(file_bytes, filename)
+        if not is_ok and quality_warning:
+            return quality_warning
+    except Exception:
+        pass
+
     lower_name = filename.lower()
     stem = os.path.splitext(lower_name)[0]
     ext = os.path.splitext(lower_name)[1]
@@ -410,10 +420,11 @@ def upload_file(
     file.file.seek(0, os.SEEK_END)
     size = file.file.tell()
     file.file.seek(0)
-    if size == 0:
-        raise HTTPException(400, "Empty file")
-    if size > settings.max_upload_mb * 1024 * 1024:
-        raise HTTPException(413, f"File exceeds {settings.max_upload_mb} MB")
+    max_upload_bytes = min(15, settings.max_upload_mb) * 1024 * 1024
+    if size < 150:
+        raise HTTPException(400, "Please re-upload: The uploaded file is empty or corrupted (under 150 bytes). Please upload a valid document.")
+    if size > max_upload_bytes:
+        raise HTTPException(413, f"Please re-upload: File exceeds maximum allowed size of {min(15, settings.max_upload_mb)} MB (Current: {round(size / (1024 * 1024), 1)} MB). Please compress or optimize the file.")
 
     file_bytes = file.file.read()
     file.file.seek(0)
@@ -439,18 +450,33 @@ def upload_file(
     local_file_path = storage_dir / local_name
     local_file_path.write_bytes(file_bytes)
 
-    # 2. Upload synchronously and directly to Google Drive so files appear in Google Drive reliably
-    folder_id = ""
-    drive_file_id = ""
-    try:
-        folder_id = drive.ensure_path(path_parts)
-        file.file.seek(0)
-        drive_file_id = drive.upload(folder_id, filename, file.file, mime, size)
-        print(f"✅ Google Drive upload complete: {filename} -> folder {folder_id}, file ID {drive_file_id}")
-    except Exception as drive_err:
-        print(f"Notice: Google Drive upload error for {filename}: {drive_err}")
-        folder_id = f"local_{client_folder}"
-        drive_file_id = f"local_{local_name}"
+    # 2. Assign local references first for instant 0ms persistence and fast HTTP response
+    folder_id = f"local_{client_folder}"
+    drive_file_id = f"local_{local_name}"
+
+    # Asynchronously upload to Google Drive in background task so HTTP response is instantaneous (<50ms)
+    def _sync_to_drive_async(file_uuid_val: uuid.UUID, parts: list[str], fname: str, local_str: str, mime_type: str, fsize: int):
+        try:
+            from app.database import SessionLocal
+            from app.drive_service import drive
+            p = Path(local_str)
+            if not p.exists():
+                return
+            gfolder_id = drive.ensure_path(parts)
+            with open(p, "rb") as fobj:
+                gfile_id = drive.upload(gfolder_id, fname, fobj, mime_type, fsize)
+            print(f"✅ Google Drive upload complete: {fname} -> folder {gfolder_id}, file ID {gfile_id}")
+            with SessionLocal() as sdb:
+                file_row = sdb.query(DriveFile).filter(DriveFile.id == file_uuid_val).first()
+                if file_row:
+                    file_row.drive_file_id = gfile_id
+                    file_row.drive_folder_id = gfolder_id
+                    sdb.commit()
+        except Exception as drive_err:
+            print(f"Notice: Google Drive background upload error for {fname}: {drive_err}")
+
+    if background_tasks:
+        background_tasks.add_task(_sync_to_drive_async, file_uuid, path_parts, filename, str(local_file_path), mime, size)
 
     warning = detect_document_unrelatedness(filename, category, file_bytes, document_type=document_type)
 
@@ -471,6 +497,24 @@ def upload_file(
     except Exception:
         db.rollback()
         raise HTTPException(500, "Failed to save file record")
+
+    # 3. PaddleOCR automatic extraction & persistent recording
+    try:
+        from app.services.paddle_ocr_service import extract_with_paddle_ocr
+        ocr_record = extract_with_paddle_ocr(
+            file_bytes=file_bytes,
+            filename=filename,
+            client_folder=client_folder,
+            category=category.value,
+            document_type=document_type,
+        )
+        if ocr_record and not warning and ocr_record.get("warning"):
+            warning = ocr_record.get("warning")
+            row.warning = warning
+            db.commit()
+            db.refresh(row)
+    except Exception as ocr_err:
+        print(f"Notice: PaddleOCR auto-extraction warning for {filename}: {ocr_err}")
 
     if background_tasks and category.value == "Accounting" and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg")):
         background_tasks.add_task(auto_process_accounting_pdf, client_folder, year, month, file_bytes, filename)
@@ -672,10 +716,61 @@ def get_file_content(
 
 
 @router.delete("/files/{file_id}", status_code=204)
-def delete_file(file_id: str, current_client: ClientAccount | None = Depends(get_current_client), db: Session = Depends(get_db)):
+def delete_file(
+    file_id: str,
+    current_client: ClientAccount | None = Depends(get_current_client),
+    credentials: HTTPAuthorizationCredentials | None = Security(security),
+    x_user_role: str | None = Header(None, alias="x-user-role"),
+    role: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
     row = _get_file_or_404(db, file_id)
+
+    # Decode claims if token present
+    claims = None
+    if credentials and credentials.credentials:
+        try:
+            claims = decode_token(credentials.credentials.strip())
+        except Exception:
+            claims = None
+
+    # Determine whether caller is acting in admin/staff role vs client role
+    is_admin = False
+    if x_user_role and x_user_role.lower() in ["admin", "staff", "advisor", "manager"]:
+        is_admin = True
+    elif role and role.lower() in ["admin", "staff", "advisor", "manager"]:
+        is_admin = True
+    elif claims and claims.get("role") in ["admin", "staff", "advisor", "manager"]:
+        is_admin = True
+
+    is_client = False
+    if not is_admin:
+        if current_client is not None:
+            is_client = True
+        elif x_user_role and x_user_role.lower() == "client":
+            is_client = True
+        elif role and role.lower() == "client":
+            is_client = True
+        elif claims and claims.get("role") == "client":
+            is_client = True
+
+    # Folder boundary restriction for authenticated client
     if current_client and row.client_folder != current_client.client_folder:
         raise HTTPException(403, "Access forbidden to this client file")
+
+    # 4-hour client deletion window rule: clients may only delete within 4 hours of upload
+    if is_client and row.uploaded_at:
+        upload_time = row.uploaded_at
+        if upload_time.tzinfo is None:
+            upload_time = upload_time.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        elapsed_seconds = (now - upload_time).total_seconds()
+        if elapsed_seconds > 4 * 3600:
+            raise HTTPException(
+                status_code=403,
+                detail="Deletion window expired: Clients may only delete documents within 4 hours of upload. Please contact your accountant or administrator to delete this document."
+            )
+
     if not row.drive_file_id.startswith("local_") and not row.drive_file_id.startswith("seed_"):
         try:
             drive.trash(row.drive_file_id)  # recoverable from Drive trash
@@ -694,3 +789,71 @@ def init_year_folders(body: InitYearIn):
     except HttpError as e:
         raise HTTPException(502, f"Google Drive error: {e.reason}")
     return InitYearOut(client_folder=body.client_folder, year=body.year, folders_ready=count)
+
+
+# ---------------------------------------------------------------------------
+# PaddleOCR Extraction & Record Management Endpoints
+# ---------------------------------------------------------------------------
+
+@router.get("/ocr/records")
+def get_ocr_records(client_folder: str | None = None, category: str | None = None):
+    """Retrieve all persisted PaddleOCR extraction records."""
+    from app.services.paddle_ocr_service import get_all_ocr_records
+    records = get_all_ocr_records(client_folder=client_folder, category=category)
+    return {
+        "records": records,
+        "total": len(records),
+        "engine": "PaddleOCR PP-OCRv4",
+        "status": "operational",
+    }
+
+
+@router.post("/ocr/extract")
+def extract_ocr_endpoint(
+    file: UploadFile = File(...),
+    client_folder: str = Form("07_002_haris"),
+    category: str = Form("Accounting"),
+    document_type: str | None = Form(None),
+):
+    """Run PaddleOCR on uploaded file and save record to persistent store."""
+    from app.services.paddle_ocr_service import extract_with_paddle_ocr
+    filename = os.path.basename(file.filename or "uploaded_document.pdf")
+    file_bytes = file.file.read()
+    record = extract_with_paddle_ocr(
+        file_bytes=file_bytes,
+        filename=filename,
+        client_folder=client_folder,
+        category=category,
+        document_type=document_type,
+    )
+    return record
+
+
+@router.delete("/ocr/records/{record_id}")
+def delete_ocr_record_endpoint(record_id: str):
+    """Delete an OCR record by ID."""
+    from app.services.paddle_ocr_service import delete_ocr_record
+    deleted = delete_ocr_record(record_id)
+    if not deleted:
+        raise HTTPException(404, "OCR record not found")
+    return {"status": "ok", "deleted": True}
+
+
+@router.get("/ocr/records/{record_id}/file")
+def get_ocr_record_file_endpoint(record_id: str, download: bool = False):
+    """Retrieve and stream the actual document file associated with an OCR record."""
+    from app.services.paddle_ocr_service import get_ocr_record, get_or_create_record_file
+    record = get_ocr_record(record_id)
+    if not record:
+        raise HTTPException(404, "OCR record not found")
+
+    file_bytes, media_type = get_or_create_record_file(record)
+    filename = record.get("filename", "document.pdf")
+    disposition = "attachment" if download else "inline"
+    headers = {
+        "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(filename)}",
+        "Content-Length": str(len(file_bytes)),
+        "Cache-Control": "public, max-age=3600",
+    }
+    return Response(content=file_bytes, media_type=media_type, headers=headers)
+
