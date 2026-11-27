@@ -1,0 +1,5 @@
+Extract the bank statement header and every transaction from the supplied OCR
+text. Preserve German dates and signed amounts; debits are negative and credits
+are positive. Do not infer missing transactions or balances. Use DD.MM.YYYY
+dates and decimal strings. Include opening and closing balances and all
+transaction counterparties, IBANs, purposes, and references when present.

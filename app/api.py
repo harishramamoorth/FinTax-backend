@@ -76,6 +76,7 @@ def auto_process_accounting_pdf(
     filename: str,
 ):
     """Background task: Analyze uploaded accounting document and generate 3 DATEV EXTF CSVs in 00_CSV/<doc_name> on Drive."""
+    raise RuntimeError("Per-document DATEV export is retired; use the batch export endpoint.")
     try:
         from pathlib import Path
         from app.services.accounting import (
@@ -188,6 +189,7 @@ def auto_process_single_csv_document(
     """Background task for Non-Accounting documents (Formation, Payroll, Correspondence):
     Extracts text/entities, creates 00_CSV folder in Drive under the month,
     and uploads the single CSV result file named <doc_stem>_<category>_<document_type>.csv."""
+    raise RuntimeError("Automatic CSV generation for non-accounting uploads is disabled.")
     try:
         from pathlib import Path
         from app.services.single_csv_exporter import extract_text_and_entities, generate_single_csv_content
@@ -269,6 +271,14 @@ def auto_process_single_csv_document(
 
     except Exception as e:
         print(f"Error processing single CSV document for {filename}: {e}")
+
+
+def process_accounting_pipeline_document(document_id: str) -> None:
+    from app.database import SessionLocal
+    from app.services.accounting.anthropic_pipeline import process_document
+
+    with SessionLocal() as db:
+        process_document(db, uuid.UUID(document_id))
 
 
 def detect_document_unrelatedness(
@@ -499,8 +509,10 @@ def upload_file(
         raise HTTPException(500, "Failed to save file record")
 
     # 3. PaddleOCR automatic extraction & persistent recording
+    ocr_record = None
     try:
         from app.services.paddle_ocr_service import extract_with_paddle_ocr
+
         ocr_record = extract_with_paddle_ocr(
             file_bytes=file_bytes,
             filename=filename,
@@ -516,10 +528,30 @@ def upload_file(
     except Exception as ocr_err:
         print(f"Notice: PaddleOCR auto-extraction warning for {filename}: {ocr_err}")
 
-    if background_tasks and category.value == "Accounting" and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg")):
-        background_tasks.add_task(auto_process_accounting_pdf, client_folder, year, month, file_bytes, filename)
-    elif background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".docx")):
-        background_tasks.add_task(auto_process_single_csv_document, client_folder, category.value, year, month, file_bytes, filename, document_type)
+    if ocr_record and category.value == "Accounting" and not is_csv and month:
+        from app.services.accounting.pipeline import ingest_ocr_record
+
+        try:
+            document = ingest_ocr_record(db, row, ocr_record, current_client)
+            db.commit()
+            if (
+                background_tasks
+                and settings.anthropic_api_key is not None
+                and settings.anthropic_api_key.get_secret_value().strip()
+            ):
+                background_tasks.add_task(
+                    process_accounting_pipeline_document, str(document.id)
+                )
+        except Exception as pipeline_error:
+            db.rollback()
+            failed_row = db.get(DriveFile, file_uuid)
+            if failed_row:
+                failed_row.warning = "OCR completed, but accounting pipeline registration failed."
+                db.commit()
+            raise HTTPException(
+                500,
+                "The file was uploaded, but its accounting pipeline record could not be saved.",
+            ) from pipeline_error
 
     return row
 

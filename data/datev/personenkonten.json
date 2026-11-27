@@ -1,0 +1,11 @@
+{
+  "verified": false,
+  "file_type": "Debitoren-Kreditoren",
+  "filename_pattern": "EXTF_Personenkonten_{timestamp}_{year}.csv",
+  "delimiter": ";",
+  "encoding": "cp1252",
+  "line_terminator": "\r\n",
+  "metadata_header": [],
+  "column_headers": [],
+  "row_fields": []
+}

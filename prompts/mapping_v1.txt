@@ -1,0 +1,6 @@
+Map a validated extracted accounting item to existing SKR03 accounts from the
+provided candidate list only. Never invent or modify an account number. Follow
+the supplied client-specific account labels, account flags, posting examples,
+and legal-form constraints. Return a short booking text of at most 60
+characters, a concise reason, and confidence. Do not claim that a mapping has
+been approved.

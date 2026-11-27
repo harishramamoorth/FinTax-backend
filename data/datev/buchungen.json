@@ -1,0 +1,11 @@
+{
+  "verified": false,
+  "file_type": "Buchungsstapel",
+  "filename_pattern": "EXTF_Buchungen_{timestamp}_{year}_{month}.csv",
+  "delimiter": ";",
+  "encoding": "cp1252",
+  "line_terminator": "\r\n",
+  "metadata_header": [],
+  "column_headers": [],
+  "row_fields": []
+}

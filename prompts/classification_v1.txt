@@ -1,0 +1,4 @@
+Classify this German business document. Choose exactly one allowed document type.
+Only tax invoices (incoming or outgoing), bank statements, and receipts proceed
+to extraction. Payroll, formation, correspondence, and other administrative
+documents must be classified as other. Do not infer accounting entries.

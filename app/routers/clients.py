@@ -6,9 +6,14 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.drive_service import drive
-from app.models import ClientAccount
-from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut
-from app.auth import create_client_token
+from app.models import ClientAccount, StaffAccount
+from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut, StaffLoginIn
+from app.auth import (
+    create_client_token,
+    create_staff_token,
+    hash_staff_password,
+    verify_staff_password,
+)
 
 
 def _passwords_match(stored_hash: str, entered: str) -> bool:
@@ -330,7 +335,10 @@ def client_login(credentials: ClientLoginIn, background_tasks: BackgroundTasks, 
             detail={"message": "Wrong password. The password you entered is incorrect.", "field": "password"}
         )
 
-    token = create_client_token(account)
+    try:
+        token = create_client_token(account)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
     return {
         "token": token,
@@ -348,4 +356,35 @@ def client_login(credentials: ClientLoginIn, background_tasks: BackgroundTasks, 
             "country": account.country,
             "currency": account.currency,
         }
+    }
+
+
+@router.post("/auth/staff-login")
+def staff_login(credentials: StaffLoginIn, db: Session = Depends(get_db)):
+    username = credentials.username.strip()
+    account = (
+        db.query(StaffAccount)
+        .filter(
+            StaffAccount.is_active.is_(True),
+            (StaffAccount.username.ilike(username) | StaffAccount.email.ilike(username)),
+        )
+        .first()
+    )
+    if account is None or not verify_staff_password(credentials.password, account.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    try:
+        token = create_staff_token(account)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return {
+        "token": token,
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": str(account.id),
+            "username": account.username,
+            "name": account.display_name,
+            "email": account.email,
+            "role": account.role,
+        },
     }

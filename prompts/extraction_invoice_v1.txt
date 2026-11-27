@@ -1,0 +1,5 @@
+Extract the invoice or receipt fields from the supplied OCR text. Preserve
+German dates and amounts as printed; do not calculate missing values. Use ISO
+currency codes, German DD.MM.YYYY dates, and decimal strings. Include line
+items, VAT totals by rate, payment terms, identifiers, and per-field confidence.
+If a value is absent, use null or an empty list rather than guessing.

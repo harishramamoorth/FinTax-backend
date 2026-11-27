@@ -118,3 +118,8 @@ class ClientLoginOut(BaseModel):
     access_token: str | None = None
     token_type: str = "bearer"
     user: dict
+
+
+class StaffLoginIn(BaseModel):
+    username: str
+    password: str

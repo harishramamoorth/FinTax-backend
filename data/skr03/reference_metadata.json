@@ -1,0 +1,551 @@
+{
+  "source": "SKR 03 Account Compass (1).html",
+  "version": "compass-1",
+  "classes": [
+    {
+      "d": "0",
+      "t": "Anlage- und Kapitalkonten",
+      "e": "fixed assets and capital",
+      "short": "Assets & capital",
+      "role": "bilanz",
+      "pill": "Balance sheet",
+      "s": "What the company owns and owes in the long term, and who owns it."
+    },
+    {
+      "d": "1",
+      "t": "Finanz- und Privatkonten",
+      "e": "financial and private accounts",
+      "short": "Money & receivables",
+      "role": "bilanz",
+      "pill": "Balance sheet",
+      "s": "Cash, bank, customers, suppliers, input VAT, output VAT and private accounts."
+    },
+    {
+      "d": "2",
+      "t": "Abgrenzungskonten",
+      "e": "non-operating accounts",
+      "short": "Non-operating",
+      "role": "neutral",
+      "pill": "P&L non-operating",
+      "s": "Expenses and income outside day-to-day business: interest, income taxes, other items."
+    },
+    {
+      "d": "3",
+      "t": "Wareneingangs- und Bestandskonten",
+      "e": "purchases and inventory",
+      "short": "Purchasing",
+      "role": "aufwand",
+      "pill": "P&L expense",
+      "s": "What is bought in order to be sold or processed."
+    },
+    {
+      "d": "4",
+      "t": "Betriebliche Aufwendungen",
+      "e": "operating expenses",
+      "short": "Costs",
+      "role": "aufwand",
+      "pill": "P&L expense",
+      "s": "Everything that keeps the business running: staff, premises, vehicles, office, depreciation."
+    },
+    {
+      "d": "5",
+      "t": "not used",
+      "short": "free"
+    },
+    {
+      "d": "6",
+      "t": "not used",
+      "short": "free"
+    },
+    {
+      "d": "7",
+      "t": "Bestände an Erzeugnissen",
+      "e": "inventory of products",
+      "short": "Inventory",
+      "role": "bilanz",
+      "pill": "Balance sheet",
+      "s": "Work in progress and finished products, only for manufacturing businesses."
+    },
+    {
+      "d": "8",
+      "t": "Erlöskonten",
+      "e": "revenue accounts",
+      "short": "Revenue",
+      "role": "ertrag",
+      "pill": "P&L income",
+      "s": "Sales by VAT rate and origin, sales deductions, withdrawals."
+    },
+    {
+      "d": "9",
+      "t": "Vortragskonten · Statistische Konten",
+      "e": "opening balances · statistical accounts",
+      "short": "Balances & stats",
+      "role": "stat",
+      "pill": "Year-end",
+      "s": "Opening balances from the prior year and statistical helper accounts for tax returns."
+    }
+  ],
+  "groups": [
+    {
+      "start": "0001",
+      "end": "0049",
+      "name_de": "Immaterielle Vermögensgegenstände",
+      "name_en": "intangible assets",
+      "description": "Purchased software, licences, goodwill."
+    },
+    {
+      "start": "0050",
+      "end": "0199",
+      "name_de": "Grundstücke und Bauten",
+      "name_en": "land and buildings",
+      "description": "Own and third-party land, buildings, construction in progress."
+    },
+    {
+      "start": "0200",
+      "end": "0299",
+      "name_de": "Technische Anlagen und Maschinen",
+      "name_en": "plant and machinery",
+      "description": ""
+    },
+    {
+      "start": "0300",
+      "end": "0499",
+      "name_de": "Betriebs- und Geschäftsausstattung",
+      "name_en": "operating and office equipment",
+      "description": "Vehicles, office equipment, tools, low-value assets and pooled items."
+    },
+    {
+      "start": "0500",
+      "end": "0599",
+      "name_de": "Finanzanlagen",
+      "name_en": "financial assets",
+      "description": "Investments, securities, long-term loans granted."
+    },
+    {
+      "start": "0600",
+      "end": "0799",
+      "name_de": "Verbindlichkeiten",
+      "name_en": "liabilities by remaining term",
+      "description": "Bank loans, liabilities to shareholders. The sub-accounts split by remaining term and are intended for balance-sheet clients."
+    },
+    {
+      "start": "0800",
+      "end": "0869",
+      "name_de": "Kapital Kapitalgesellschaft",
+      "name_en": "equity of a corporation",
+      "description": "For GmbH and UG: share capital, reserves, profit and loss brought forward."
+    },
+    {
+      "start": "0870",
+      "end": "0929",
+      "name_de": "Kapital Personengesellschaft",
+      "name_en": "equity of a partnership",
+      "description": "For OHG and KG: fixed and variable capital accounts. Empty for a UG."
+    },
+    {
+      "start": "0930",
+      "end": "0949",
+      "name_de": "Sonderposten",
+      "name_en": "special items",
+      "description": ""
+    },
+    {
+      "start": "0950",
+      "end": "0979",
+      "name_de": "Rückstellungen",
+      "name_en": "provisions",
+      "description": "For taxes, year-end costs and other uncertain obligations."
+    },
+    {
+      "start": "0980",
+      "end": "0999",
+      "name_de": "Rechnungsabgrenzung und Wertberichtigungen",
+      "name_en": "accruals and valuation allowances",
+      "description": "Prepaid expenses and deferred income at year-end, allowances on receivables."
+    },
+    {
+      "start": "1000",
+      "end": "1099",
+      "name_de": "Kasse",
+      "name_en": "cash",
+      "description": ""
+    },
+    {
+      "start": "1100",
+      "end": "1299",
+      "name_de": "Banken",
+      "name_en": "banks",
+      "description": "The client's bank accounts, here incl. 1200 Qonto Bank."
+    },
+    {
+      "start": "1300",
+      "end": "1399",
+      "name_de": "Wechsel, Schecks, Wertpapiere, Geldtransit",
+      "name_en": "bills, cheques, securities, cash in transit",
+      "description": "1360 cash in transit for transfers between cash and bank."
+    },
+    {
+      "start": "1400",
+      "end": "1499",
+      "name_de": "Forderungen aus Lieferungen und Leistungen",
+      "name_en": "trade receivables",
+      "description": "1400 is the control account for all customers."
+    },
+    {
+      "start": "1500",
+      "end": "1559",
+      "name_de": "Sonstige Vermögensgegenstände",
+      "name_en": "other assets",
+      "description": "Deposits, receivables from staff or shareholders, VAT refunds."
+    },
+    {
+      "start": "1560",
+      "end": "1589",
+      "name_de": "Vorsteuer",
+      "name_en": "input VAT",
+      "description": "Input VAT from purchase invoices. Usually posted automatically via AV accounts or tax codes."
+    },
+    {
+      "start": "1590",
+      "end": "1599",
+      "name_de": "Verrechnungskonten",
+      "name_en": "clearing accounts",
+      "description": "Pass-through items and clearing of down payments."
+    },
+    {
+      "start": "1600",
+      "end": "1699",
+      "name_de": "Verbindlichkeiten aus Lieferungen und Leistungen",
+      "name_en": "trade payables",
+      "description": "1600 is the control account for all suppliers."
+    },
+    {
+      "start": "1700",
+      "end": "1769",
+      "name_de": "Sonstige Verbindlichkeiten",
+      "name_en": "other liabilities",
+      "description": "Wages, payroll tax, social security, credit card, loans."
+    },
+    {
+      "start": "1770",
+      "end": "1799",
+      "name_de": "Umsatzsteuer",
+      "name_en": "output VAT",
+      "description": "VAT on sales invoices, advance payments and settlement with the tax office."
+    },
+    {
+      "start": "1800",
+      "end": "1899",
+      "name_de": "Privat (Vollhafter/Einzelunternehmer)",
+      "name_en": "private accounts of sole traders and general partners",
+      "description": "Drawings and contributions. Do not use for a UG/GmbH."
+    },
+    {
+      "start": "1900",
+      "end": "1999",
+      "name_de": "Privat Teilhafter",
+      "name_en": "private accounts of limited partners",
+      "description": "For limited partners (Kommanditisten)."
+    },
+    {
+      "start": "2000",
+      "end": "2099",
+      "name_de": "Betriebs- und periodenfremde Aufwendungen",
+      "name_en": "non-operating and prior-period expenses",
+      "description": ""
+    },
+    {
+      "start": "2100",
+      "end": "2199",
+      "name_de": "Zinsen und ähnliche Aufwendungen",
+      "name_en": "interest expenses",
+      "description": ""
+    },
+    {
+      "start": "2200",
+      "end": "2299",
+      "name_de": "Steuern vom Einkommen und Ertrag",
+      "name_en": "income taxes",
+      "description": "Corporate income tax, solidarity surcharge."
+    },
+    {
+      "start": "2300",
+      "end": "2499",
+      "name_de": "Sonstige Aufwendungen",
+      "name_en": "other expenses",
+      "description": "Asset disposals, donations, bad debts."
+    },
+    {
+      "start": "2500",
+      "end": "2599",
+      "name_de": "Betriebs- und periodenfremde Erträge",
+      "name_en": "non-operating and prior-period income",
+      "description": ""
+    },
+    {
+      "start": "2600",
+      "end": "2699",
+      "name_de": "Zins- und Beteiligungserträge",
+      "name_en": "interest and investment income",
+      "description": ""
+    },
+    {
+      "start": "2700",
+      "end": "2799",
+      "name_de": "Sonstige Erträge",
+      "name_en": "other income",
+      "description": "Release of provisions, insurance payouts."
+    },
+    {
+      "start": "2800",
+      "end": "2999",
+      "name_de": "Kalkulatorische Kosten",
+      "name_en": "imputed costs",
+      "description": "Only for cost accounting, rarely used day to day."
+    },
+    {
+      "start": "3000",
+      "end": "3099",
+      "name_de": "Roh-, Hilfs- und Betriebsstoffe",
+      "name_en": "raw materials and supplies",
+      "description": ""
+    },
+    {
+      "start": "3100",
+      "end": "3199",
+      "name_de": "Fremdleistungen und § 13b UStG",
+      "name_en": "subcontracting and reverse charge",
+      "description": "Subcontractors, construction services, services from foreign suppliers (reverse charge)."
+    },
+    {
+      "start": "3200",
+      "end": "3699",
+      "name_de": "Wareneingang",
+      "name_en": "purchases of goods",
+      "description": "Split by VAT rate and origin (Germany, EU, non-EU)."
+    },
+    {
+      "start": "3700",
+      "end": "3799",
+      "name_de": "Nachlässe, Skonti, Boni, Rabatte",
+      "name_en": "discounts, rebates, bonuses",
+      "description": "Reductions of the purchase price."
+    },
+    {
+      "start": "3800",
+      "end": "3899",
+      "name_de": "Bezugsnebenkosten",
+      "name_en": "incidental purchase costs",
+      "description": "Freight, customs, returnable packaging."
+    },
+    {
+      "start": "3900",
+      "end": "3999",
+      "name_de": "Bestände und Bestandsveränderungen",
+      "name_en": "inventory and changes in inventory",
+      "description": "Stocktake values at year-end."
+    },
+    {
+      "start": "4000",
+      "end": "4099",
+      "name_de": "Material- und Stoffverbrauch",
+      "name_en": "materials consumed",
+      "description": ""
+    },
+    {
+      "start": "4100",
+      "end": "4199",
+      "name_de": "Personalaufwendungen",
+      "name_en": "personnel expenses",
+      "description": "Wages, salaries, social security, mini-jobs."
+    },
+    {
+      "start": "4200",
+      "end": "4299",
+      "name_de": "Raumkosten",
+      "name_en": "occupancy costs",
+      "description": "Rent, utilities, cleaning."
+    },
+    {
+      "start": "4300",
+      "end": "4499",
+      "name_de": "Steuern, Versicherungen, Beiträge",
+      "name_en": "taxes, insurance, dues",
+      "description": "Trade tax, business insurance, membership fees."
+    },
+    {
+      "start": "4500",
+      "end": "4599",
+      "name_de": "Fahrzeugkosten",
+      "name_en": "vehicle costs",
+      "description": "Vehicle tax and insurance, fuel, repairs, leasing."
+    },
+    {
+      "start": "4600",
+      "end": "4699",
+      "name_de": "Werbe-, Bewirtungs- und Reisekosten",
+      "name_en": "advertising, entertainment, travel",
+      "description": "Entertainment is split into 70% deductible (4650) and 30% non-deductible (4654)."
+    },
+    {
+      "start": "4700",
+      "end": "4799",
+      "name_de": "Kosten der Warenabgabe",
+      "name_en": "selling costs",
+      "description": "Packaging, freight, sales commissions."
+    },
+    {
+      "start": "4800",
+      "end": "4899",
+      "name_de": "Reparaturen, Leasing, Abschreibungen",
+      "name_en": "repairs, leasing, depreciation",
+      "description": "Maintenance and depreciation of all fixed assets."
+    },
+    {
+      "start": "4900",
+      "end": "4989",
+      "name_de": "Sonstige betriebliche Aufwendungen",
+      "name_en": "other operating expenses",
+      "description": "Postage, telephone, office, advisors, bookkeeping, bank charges."
+    },
+    {
+      "start": "4990",
+      "end": "4999",
+      "name_de": "Kalkulatorische Kosten",
+      "name_en": "imputed costs",
+      "description": ""
+    },
+    {
+      "start": "7000",
+      "end": "7999",
+      "name_de": "Bestände an Erzeugnissen",
+      "name_en": "inventory of products",
+      "description": "Only relevant for businesses with their own production."
+    },
+    {
+      "start": "8000",
+      "end": "8199",
+      "name_de": "Steuerfreie Umsätze und Sonderfälle",
+      "name_en": "VAT-exempt sales and special cases",
+      "description": "Exempt sales, intra-EU supplies, small businesses."
+    },
+    {
+      "start": "8200",
+      "end": "8399",
+      "name_de": "Erlöse 0 %, 7 % und Auslandsleistungen",
+      "name_en": "revenue 0%, 7% and foreign services",
+      "description": "Including services to other EU countries and non-EU countries."
+    },
+    {
+      "start": "8400",
+      "end": "8499",
+      "name_de": "Erlöse 19 % USt",
+      "name_en": "revenue 19% VAT",
+      "description": "The standard revenue account."
+    },
+    {
+      "start": "8500",
+      "end": "8599",
+      "name_de": "Provisionen, Nebenerlöse, Sonderbetriebseinnahmen",
+      "name_en": "commissions, ancillary revenue, special business income",
+      "description": ""
+    },
+    {
+      "start": "8600",
+      "end": "8699",
+      "name_de": "Sonstige Erlöse und Sachbezüge",
+      "name_en": "other revenue and benefits in kind",
+      "description": "Benefits in kind charged to staff, other operating income."
+    },
+    {
+      "start": "8700",
+      "end": "8799",
+      "name_de": "Erlösschmälerungen",
+      "name_en": "sales deductions",
+      "description": "Cash discounts, bonuses and rebates granted."
+    },
+    {
+      "start": "8800",
+      "end": "8899",
+      "name_de": "Erlöse aus Anlagenverkäufen",
+      "name_en": "proceeds from asset sales",
+      "description": ""
+    },
+    {
+      "start": "8900",
+      "end": "8999",
+      "name_de": "Unentgeltliche Wertabgaben",
+      "name_en": "private withdrawals",
+      "description": "Private use of vehicles, withdrawal of goods and services."
+    },
+    {
+      "start": "9000",
+      "end": "9099",
+      "name_de": "Saldenvorträge",
+      "name_en": "opening balances",
+      "description": "Opening entries at the start of the year (code V)."
+    },
+    {
+      "start": "9100",
+      "end": "9499",
+      "name_de": "Kapitalkonten-Umbuchungen und Statistik",
+      "name_en": "capital account transfers and statistics",
+      "description": "Helper accounts for partnerships and key figures."
+    },
+    {
+      "start": "9500",
+      "end": "9999",
+      "name_de": "Statistische Konten",
+      "name_en": "statistical accounts",
+      "description": "For tax returns, notes to the financial statements and special cases. New staff rarely need these."
+    }
+  ],
+  "flags": {
+    "AM": [
+      "Automatic account, output VAT",
+      "Post the gross amount, no tax code. Agenda extracts the output VAT automatically.",
+      "8400"
+    ],
+    "AV": [
+      "Automatic account, input VAT",
+      "Post the gross amount, no tax code. Agenda extracts the input VAT automatically.",
+      "3400"
+    ],
+    "S": [
+      "Control account (Sammelkonto)",
+      "Never post directly. Filled by the software from personal accounts or the automatic tax function.",
+      "1400"
+    ],
+    "F": [
+      "Function account (Funktionskonto)",
+      "Account with a special software function, e.g. cash, receivables or private accounts. You may post to it, but Agenda evaluates it separately.",
+      "1200"
+    ],
+    "R": [
+      "Reserved (reserviert)",
+      "Never post. Placeholder for future accounts.",
+      "2000"
+    ],
+    "V": [
+      "Opening balance account (Vortragskonto)",
+      "Only for opening balances at the start of the year.",
+      "9000"
+    ]
+  },
+  "program_links": {
+    "K": [
+      "Körperschaftsteuer (corporate income tax)",
+      "The account feeds into the corporate income tax return, e.g. as a non-deductible expense or tax-free income."
+    ],
+    "U": [
+      "Umsatzsteuer (VAT)",
+      "The account is linked to a box on the VAT return (advance return or annual return)."
+    ],
+    "G": [
+      "Gewerbesteuer (trade tax)",
+      "The account is treated separately for trade tax (e.g. add-backs)."
+    ]
+  },
+  "account_count": 1813,
+  "core_account_count": 132
+}

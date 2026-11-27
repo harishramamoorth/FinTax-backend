@@ -13,3 +13,4 @@ httpx
 pypdf
 pillow
 pyjwt>=2.8.0
+anthropic>=0.40.0

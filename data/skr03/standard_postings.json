@@ -1,0 +1,86 @@
+[
+  {
+    "description": "Sales invoice €1,190 gross, 19% VAT",
+    "debit_account": "10000",
+    "credit_account": "8400",
+    "guidance": "8400 is an AM account: Agenda posts €190 to 1776 automatically."
+  },
+  {
+    "description": "Customer pays the invoice by bank transfer",
+    "debit_account": "1200",
+    "credit_account": "10000",
+    "guidance": "Clears the open item on the customer account."
+  },
+  {
+    "description": "Goods purchased on account, 19%",
+    "debit_account": "3400",
+    "credit_account": "70000",
+    "guidance": "AV account: input VAT goes to 1576 automatically."
+  },
+  {
+    "description": "Supplier paid by bank",
+    "debit_account": "70000",
+    "credit_account": "1200",
+    "guidance": "Any cash discount taken goes to 3736 (cash discounts received 19%)."
+  },
+  {
+    "description": "Printer paper paid in cash",
+    "debit_account": "4930",
+    "credit_account": "1000",
+    "guidance": "Not an automatic account, so add the input VAT tax code."
+  },
+  {
+    "description": "Office rent by standing order",
+    "debit_account": "4210",
+    "credit_account": "1200",
+    "guidance": "Use a tax code only if the landlord charges VAT."
+  },
+  {
+    "description": "Salaries per payroll journal",
+    "debit_account": "4120",
+    "credit_account": "1755",
+    "guidance": "Net pay, payroll tax and social security are then split to 1740, 1741 and 1742. Employer social security: 4130."
+  },
+  {
+    "description": "Fuel for the company car",
+    "debit_account": "4530",
+    "credit_account": "1200",
+    "guidance": "Running vehicle costs with the input VAT tax code."
+  },
+  {
+    "description": "Laptop for €1,100 net",
+    "debit_account": "0420",
+    "credit_account": "70000",
+    "guidance": "Above €800 net it is capitalised and depreciated via 4830. Up to €800: 0480 or 4855."
+  },
+  {
+    "description": "VAT advance payment to the tax office",
+    "debit_account": "1780",
+    "credit_account": "1200",
+    "guidance": "Class 1, not an expense."
+  },
+  {
+    "description": "Bank account fees",
+    "debit_account": "4970",
+    "credit_account": "1200",
+    "guidance": "No input VAT, banking services are VAT-exempt."
+  },
+  {
+    "description": "Tax advisor's invoice for bookkeeping",
+    "debit_account": "4955",
+    "credit_account": "70000",
+    "guidance": "Add the input VAT tax code. Annual accounts: 4957."
+  },
+  {
+    "description": "Software subscription from an EU provider (e.g. Ireland)",
+    "debit_account": "3123",
+    "credit_account": "1200",
+    "guidance": "Reverse charge under § 13b: the AV account posts 19% output VAT and 19% input VAT at the same time."
+  },
+  {
+    "description": "Business lunch with a client, €119 gross",
+    "debit_account": "4650 / 4654",
+    "credit_account": "1200",
+    "guidance": "70% to 4650 with input VAT, 30% to 4654 (non-deductible)."
+  }
+]

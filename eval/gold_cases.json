@@ -1,0 +1,195 @@
+{
+  "cases": [
+    {
+      "case_id": "posting-01",
+      "suite": "standard_postings",
+      "description": "Sales invoice €1,190 gross, 19% VAT",
+      "expected_debit_accounts": [
+        "10000"
+      ],
+      "expected_credit_accounts": [
+        "8400"
+      ]
+    },
+    {
+      "case_id": "posting-02",
+      "suite": "standard_postings",
+      "description": "Customer pays the invoice by bank transfer",
+      "expected_debit_accounts": [
+        "1200"
+      ],
+      "expected_credit_accounts": [
+        "10000"
+      ]
+    },
+    {
+      "case_id": "posting-03",
+      "suite": "standard_postings",
+      "description": "Goods purchased on account, 19%",
+      "expected_debit_accounts": [
+        "3400"
+      ],
+      "expected_credit_accounts": [
+        "70000"
+      ]
+    },
+    {
+      "case_id": "posting-04",
+      "suite": "standard_postings",
+      "description": "Supplier paid by bank",
+      "expected_debit_accounts": [
+        "70000"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "posting-05",
+      "suite": "standard_postings",
+      "description": "Printer paper paid in cash",
+      "expected_debit_accounts": [
+        "4930"
+      ],
+      "expected_credit_accounts": [
+        "1000"
+      ]
+    },
+    {
+      "case_id": "posting-06",
+      "suite": "standard_postings",
+      "description": "Office rent by standing order",
+      "expected_debit_accounts": [
+        "4210"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "posting-07",
+      "suite": "standard_postings",
+      "description": "Salaries per payroll journal",
+      "expected_debit_accounts": [
+        "4120"
+      ],
+      "expected_credit_accounts": [
+        "1755"
+      ]
+    },
+    {
+      "case_id": "posting-08",
+      "suite": "standard_postings",
+      "description": "Fuel for the company car",
+      "expected_debit_accounts": [
+        "4530"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "posting-09",
+      "suite": "standard_postings",
+      "description": "Laptop for €1,100 net",
+      "expected_debit_accounts": [
+        "0420"
+      ],
+      "expected_credit_accounts": [
+        "70000"
+      ]
+    },
+    {
+      "case_id": "posting-10",
+      "suite": "standard_postings",
+      "description": "VAT advance payment to the tax office",
+      "expected_debit_accounts": [
+        "1780"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "posting-11",
+      "suite": "standard_postings",
+      "description": "Bank account fees",
+      "expected_debit_accounts": [
+        "4970"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "posting-12",
+      "suite": "standard_postings",
+      "description": "Tax advisor's invoice for bookkeeping",
+      "expected_debit_accounts": [
+        "4955"
+      ],
+      "expected_credit_accounts": [
+        "70000"
+      ]
+    },
+    {
+      "case_id": "posting-13",
+      "suite": "standard_postings",
+      "description": "Software subscription from an EU provider (e.g. Ireland)",
+      "expected_debit_accounts": [
+        "3123"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "posting-14",
+      "suite": "standard_postings",
+      "description": "Business lunch with a client, €119 gross",
+      "expected_debit_accounts": [
+        "4650",
+        "4654"
+      ],
+      "expected_credit_accounts": [
+        "1200"
+      ]
+    },
+    {
+      "case_id": "quiz-01",
+      "suite": "compass_quiz",
+      "description": "The client takes €500 from the shop till to the bank. Which account holds the amount in between?",
+      "expected_account": "1360"
+    },
+    {
+      "case_id": "quiz-02",
+      "suite": "compass_quiz",
+      "description": "Invoice to a customer for food, 7% VAT.",
+      "expected_account": "8300"
+    },
+    {
+      "case_id": "quiz-03",
+      "suite": "compass_quiz",
+      "description": "Annual premium for business liability insurance.",
+      "expected_account": "4360"
+    },
+    {
+      "case_id": "quiz-04",
+      "suite": "compass_quiz",
+      "description": "Trade tax advance payment for the current quarter.",
+      "expected_account": "4320"
+    },
+    {
+      "case_id": "quiz-05",
+      "suite": "compass_quiz",
+      "description": "A business customer in France receives a consulting service (B2B).",
+      "expected_account": "8336"
+    },
+    {
+      "case_id": "quiz-06",
+      "suite": "compass_quiz",
+      "description": "The managing director of the UG also uses the company car privately (1% rule).",
+      "expected_account": "8611"
+    }
+  ]
+}

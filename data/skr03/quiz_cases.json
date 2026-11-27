@@ -1,0 +1,32 @@
+[
+  {
+    "question": "The client takes €500 from the shop till to the bank. Which account holds the amount in between?",
+    "expected_account": "1360",
+    "explanation": "Cash in transit: 1360 to 1000 when taken from the till, 1200 to 1360 when credited to the bank."
+  },
+  {
+    "question": "Invoice to a customer for food, 7% VAT.",
+    "expected_account": "8300",
+    "explanation": "Revenue 7% VAT, an AM account. The output VAT goes to 1771 automatically."
+  },
+  {
+    "question": "Annual premium for business liability insurance.",
+    "expected_account": "4360",
+    "explanation": "Insurance. Insurance is VAT-exempt, so no tax code."
+  },
+  {
+    "question": "Trade tax advance payment for the current quarter.",
+    "expected_account": "4320",
+    "explanation": "In SKR 03 trade tax sits in class 4, whereas corporate income tax is in class 2 (2200)."
+  },
+  {
+    "question": "A business customer in France receives a consulting service (B2B).",
+    "expected_account": "8336",
+    "explanation": "Service taxable in another EU country; the customer owes the VAT (reverse charge)."
+  },
+  {
+    "question": "The managing director of the UG also uses the company car privately (1% rule).",
+    "expected_account": "8611",
+    "explanation": "For a UG this is a benefit in kind for an employee and runs through payroll. For a sole trader you would use 8921 instead."
+  }
+]

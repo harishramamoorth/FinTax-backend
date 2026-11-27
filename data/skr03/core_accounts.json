@@ -1,0 +1,1661 @@
+[
+  {
+    "account_nr": "0027",
+    "name_de": "EDV-Software, entgeltlich erworben",
+    "name_en": "Purchased software",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Immaterielle Vermögensgegenstände",
+    "is_core": true
+  },
+  {
+    "account_nr": "0035",
+    "name_de": "Geschäfts- oder Firmenwert",
+    "name_en": "Goodwill",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Immaterielle Vermögensgegenstände",
+    "is_core": true
+  },
+  {
+    "account_nr": "0320",
+    "name_de": "Pkw",
+    "name_en": "Passenger cars",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Betriebs- und Geschäftsausstattung",
+    "is_core": true
+  },
+  {
+    "account_nr": "0350",
+    "name_de": "Lkw",
+    "name_en": "Trucks",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Betriebs- und Geschäftsausstattung",
+    "is_core": true
+  },
+  {
+    "account_nr": "0410",
+    "name_de": "Geschäftsausstattung",
+    "name_en": "Business equipment",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Betriebs- und Geschäftsausstattung",
+    "is_core": true
+  },
+  {
+    "account_nr": "0420",
+    "name_de": "Büroeinrichtung",
+    "name_en": "Office furniture and equipment",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Betriebs- und Geschäftsausstattung",
+    "is_core": true
+  },
+  {
+    "account_nr": "0480",
+    "name_de": "Geringw. Wirtschaftsgüter",
+    "name_en": "Low-value assets (up to €800 net)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Betriebs- und Geschäftsausstattung",
+    "is_core": true
+  },
+  {
+    "account_nr": "0485",
+    "name_de": "Wirtschaftsgüter (Sammelposten)",
+    "name_en": "Pooled low-value assets (€250–1,000)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Betriebs- und Geschäftsausstattung",
+    "is_core": true
+  },
+  {
+    "account_nr": "0510",
+    "name_de": "Beteiligungen",
+    "name_en": "Equity investments",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Finanzanlagen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0550",
+    "name_de": "Darlehen",
+    "name_en": "Loans granted",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Finanzanlagen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0630",
+    "name_de": "Verbindlichkeiten gegenüber Kreditinstituten",
+    "name_en": "Liabilities to banks",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "0730",
+    "name_de": "Verbindlichkeiten gegenüber Gesellschaftern",
+    "name_en": "Liabilities to shareholders",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "0800",
+    "name_de": "Gezeichnetes Kapital",
+    "name_en": "Subscribed share capital",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Kapital Kapitalgesellschaft",
+    "is_core": true
+  },
+  {
+    "account_nr": "0840",
+    "name_de": "Kapitalrücklage",
+    "name_en": "Capital reserve",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Kapital Kapitalgesellschaft",
+    "is_core": true
+  },
+  {
+    "account_nr": "0860",
+    "name_de": "Gewinnvortrag vor Verwendung",
+    "name_en": "Profit brought forward",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Kapital Kapitalgesellschaft",
+    "is_core": true
+  },
+  {
+    "account_nr": "0868",
+    "name_de": "Verlustvortrag vor Verwendung",
+    "name_en": "Loss brought forward",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Kapital Kapitalgesellschaft",
+    "is_core": true
+  },
+  {
+    "account_nr": "0870",
+    "name_de": "Festkapital",
+    "name_en": "Fixed capital (partnership)",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Kapital Personengesellschaft",
+    "is_core": true
+  },
+  {
+    "account_nr": "0880",
+    "name_de": "Variables Kapital",
+    "name_en": "Variable capital (partnership)",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Kapital Personengesellschaft",
+    "is_core": true
+  },
+  {
+    "account_nr": "0955",
+    "name_de": "Steuerrückstellungen",
+    "name_en": "Tax provisions",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Rückstellungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0956",
+    "name_de": "Gewerbesteuerrückstellung nach § 4 Abs. 5 EStG",
+    "name_en": "Trade tax provision",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "0",
+    "group": "Rückstellungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0970",
+    "name_de": "Sonstige Rückstellungen",
+    "name_en": "Other provisions",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Rückstellungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0977",
+    "name_de": "Rückstellungen für Abschluss- und Prüfungskosten",
+    "name_en": "Provisions for year-end and audit costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Rückstellungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0980",
+    "name_de": "Aktive Rechnungsabgrenzung",
+    "name_en": "Prepaid expenses",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Rechnungsabgrenzung und Wertberichtigungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "0990",
+    "name_de": "Passive Rechnungsabgrenzung",
+    "name_en": "Deferred income",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "0",
+    "group": "Rechnungsabgrenzung und Wertberichtigungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "1000",
+    "name_de": "Kasse",
+    "name_en": "Cash on hand",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Kasse",
+    "is_core": true
+  },
+  {
+    "account_nr": "1200",
+    "name_de": "Qonto Bank",
+    "name_en": "Bank account (Qonto)",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Banken",
+    "is_core": true
+  },
+  {
+    "account_nr": "1360",
+    "name_de": "Geldtransit",
+    "name_en": "Cash in transit",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Wechsel, Schecks, Wertpapiere, Geldtransit",
+    "is_core": true
+  },
+  {
+    "account_nr": "1400",
+    "name_de": "Forderungen aus Lieferungen u. Leistung",
+    "name_en": "Trade receivables (control account)",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Forderungen aus Lieferungen und Leistungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "1500",
+    "name_de": "Sonstige Vermögensgegenstände",
+    "name_en": "Other assets",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Vermögensgegenstände",
+    "is_core": true
+  },
+  {
+    "account_nr": "1525",
+    "name_de": "Kautionen",
+    "name_en": "Security deposits",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Vermögensgegenstände",
+    "is_core": true
+  },
+  {
+    "account_nr": "1548",
+    "name_de": "Vorsteuer in Folgeperiode / im Folgejahr abziehbar",
+    "name_en": "Input VAT deductible in a later period",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Vermögensgegenstände",
+    "is_core": true
+  },
+  {
+    "account_nr": "1571",
+    "name_de": "Abziehbare Vorsteuer 7 %",
+    "name_en": "Deductible input VAT 7%",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Vorsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1576",
+    "name_de": "Abziehbare Vorsteuer 19%",
+    "name_en": "Deductible input VAT 19%",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Vorsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1588",
+    "name_de": "Entstandene Einfuhrumsatzsteuer",
+    "name_en": "Import VAT incurred",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Vorsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1590",
+    "name_de": "Durchlaufende Posten",
+    "name_en": "Pass-through items",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Verrechnungskonten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1600",
+    "name_de": "Verbindl. aus Lieferungen u. Leistungen",
+    "name_en": "Trade payables (control account)",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Verbindlichkeiten aus Lieferungen und Leistungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "1700",
+    "name_de": "Sonstige Verbindlichkeiten",
+    "name_en": "Other liabilities",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1730",
+    "name_de": "Kreditkartenabrechnung",
+    "name_en": "Credit card settlement",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1740",
+    "name_de": "Verbindlichkeiten aus Lohn und Gehalt",
+    "name_en": "Wages and salaries payable",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1741",
+    "name_de": "Verbindlichkeiten aus Lohn- und Kirchensteuer",
+    "name_en": "Payroll tax and church tax payable",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1742",
+    "name_de": "Verbindlichkeiten soziale Sicherheit",
+    "name_en": "Social security contributions payable",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1755",
+    "name_de": "Lohn- und Gehaltsverrechnungen",
+    "name_en": "Payroll clearing account",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Sonstige Verbindlichkeiten",
+    "is_core": true
+  },
+  {
+    "account_nr": "1771",
+    "name_de": "Umsatzsteuer 7 %",
+    "name_en": "Output VAT 7%",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Umsatzsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1776",
+    "name_de": "Umsatzsteuer 19%",
+    "name_en": "Output VAT 19%",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Umsatzsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1780",
+    "name_de": "Umsatzsteuer-Vorauszahlungen",
+    "name_en": "VAT advance payments",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Umsatzsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1787",
+    "name_de": "Umsatzsteuer nach § 13b UStG 19%",
+    "name_en": "Reverse-charge VAT 19% (§ 13b)",
+    "flag": "S",
+    "flags": [
+      "S"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Umsatzsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1789",
+    "name_de": "Umsatzsteuer laufendes Jahr",
+    "name_en": "VAT current year",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Umsatzsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1790",
+    "name_de": "Umsatzsteuer Vorjahr",
+    "name_en": "VAT prior year",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Umsatzsteuer",
+    "is_core": true
+  },
+  {
+    "account_nr": "1800",
+    "name_de": "Privatentnahmen allgemein",
+    "name_en": "Owner's drawings",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Privat (Vollhafter/Einzelunternehmer)",
+    "is_core": true
+  },
+  {
+    "account_nr": "1890",
+    "name_de": "Privateinlagen",
+    "name_en": "Owner's contributions",
+    "flag": "F",
+    "flags": [
+      "F"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "1",
+    "group": "Privat (Vollhafter/Einzelunternehmer)",
+    "is_core": true
+  },
+  {
+    "account_nr": "2010",
+    "name_de": "Betriebsfremde Aufwendungen",
+    "name_en": "Non-operating expenses",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "2",
+    "group": "Betriebs- und periodenfremde Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "2020",
+    "name_de": "Periodenfremde Aufwendungen",
+    "name_en": "Prior-period expenses",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "2",
+    "group": "Betriebs- und periodenfremde Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "2100",
+    "name_de": "Zinsen und ähnliche Aufwendungen",
+    "name_en": "Interest and similar expenses",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "2",
+    "group": "Zinsen und ähnliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "2200",
+    "name_de": "Körperschaftsteuer",
+    "name_en": "Corporate income tax",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "2",
+    "group": "Steuern vom Einkommen und Ertrag",
+    "is_core": true
+  },
+  {
+    "account_nr": "2208",
+    "name_de": "Solidaritätszuschlag",
+    "name_en": "Solidarity surcharge",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "2",
+    "group": "Steuern vom Einkommen und Ertrag",
+    "is_core": true
+  },
+  {
+    "account_nr": "2310",
+    "name_de": "Anlagenabgänge Sachanlagen (Restbuchwert bei Buchverlust)",
+    "name_en": "Disposal of fixed assets (net book value, at a loss)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "2",
+    "group": "Sonstige Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "2380",
+    "name_de": "Zuwendungen, Spenden, steuerlich nicht abziehbar",
+    "name_en": "Donations, not tax-deductible",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "2",
+    "group": "Sonstige Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "2400",
+    "name_de": "Forderungsverluste (übliche Höhe)",
+    "name_en": "Bad debt losses (normal level)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "2",
+    "group": "Sonstige Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "2650",
+    "name_de": "Sonstige Zinsen und ähnliche Erträge",
+    "name_en": "Other interest income",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "2",
+    "group": "Zins- und Beteiligungserträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "2700",
+    "name_de": "Andere betriebs- und/oder periodenfremde (neutrale) sonstige Erträge",
+    "name_en": "Other non-operating income",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "2",
+    "group": "Sonstige Erträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "2735",
+    "name_de": "Erträge aus der Auflösung von Rückstellungen",
+    "name_en": "Income from release of provisions",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "2",
+    "group": "Sonstige Erträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "2742",
+    "name_de": "Versicherungsentschädigungen und Schadenersatzleistungen",
+    "name_en": "Insurance payouts and damages received",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "2",
+    "group": "Sonstige Erträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "3100",
+    "name_de": "Fremdleistungen",
+    "name_en": "Subcontracted services",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Fremdleistungen und § 13b UStG",
+    "is_core": true
+  },
+  {
+    "account_nr": "3123",
+    "name_de": "Sonstige Leistungen eines im anderen EU-Land ansässigen Unternehmers 19 % Vorsteuer und 19 % Umsatzsteuer",
+    "name_en": "Services from an EU-based supplier, 19% input and output VAT (reverse charge)",
+    "flag": "AV",
+    "flags": [
+      "AV"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Fremdleistungen und § 13b UStG",
+    "is_core": true
+  },
+  {
+    "account_nr": "3200",
+    "name_de": "Wareneingang",
+    "name_en": "Purchases of goods",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Wareneingang",
+    "is_core": true
+  },
+  {
+    "account_nr": "3300",
+    "name_de": "Wareneingang 7 % Vorsteuer",
+    "name_en": "Purchases of goods, 7% input VAT",
+    "flag": "AV",
+    "flags": [
+      "AV"
+    ],
+    "program_link": null,
+    "range_end": "3309",
+    "class": "3",
+    "group": "Wareneingang",
+    "is_core": true
+  },
+  {
+    "account_nr": "3400",
+    "name_de": "Wareneingang 19% Vorsteuer",
+    "name_en": "Purchases of goods, 19% input VAT",
+    "flag": "AV",
+    "flags": [
+      "AV"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Wareneingang",
+    "is_core": true
+  },
+  {
+    "account_nr": "3425",
+    "name_de": "Innergemeinschaftlicher Erwerb 19 % Vorsteuer und 19 % Umsatzsteuer",
+    "name_en": "Intra-EU acquisition, 19% input and output VAT",
+    "flag": "AV",
+    "flags": [
+      "AV"
+    ],
+    "program_link": "U",
+    "range_end": "3429",
+    "class": "3",
+    "group": "Wareneingang",
+    "is_core": true
+  },
+  {
+    "account_nr": "3736",
+    "name_de": "Erhaltene Skonti 19% VSt",
+    "name_en": "Cash discounts received, 19% input VAT",
+    "flag": "S/AV",
+    "flags": [
+      "S",
+      "AV"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Nachlässe, Skonti, Boni, Rabatte",
+    "is_core": true
+  },
+  {
+    "account_nr": "3800",
+    "name_de": "Bezugsnebenkosten",
+    "name_en": "Incidental purchase costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Bezugsnebenkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "3970",
+    "name_de": "Roh-, Hilfs- und Betriebsstoffe (Bestand)",
+    "name_en": "Raw materials and supplies (inventory)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Bestände und Bestandsveränderungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "3980",
+    "name_de": "Waren (Bestand)",
+    "name_en": "Merchandise (inventory)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "3",
+    "group": "Bestände und Bestandsveränderungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4100",
+    "name_de": "Löhne und Gehälter",
+    "name_en": "Wages and salaries",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Personalaufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4120",
+    "name_de": "Gehälter",
+    "name_en": "Salaries",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Personalaufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4130",
+    "name_de": "Gesetzliche Sozialaufwendungen",
+    "name_en": "Employer's statutory social security",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Personalaufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4138",
+    "name_de": "Beiträge zur Berufsgenossenschaft",
+    "name_en": "Employers' liability insurance",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Personalaufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4190",
+    "name_de": "Aushilfslöhne",
+    "name_en": "Wages for temporary staff",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Personalaufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4200",
+    "name_de": "Raumkosten",
+    "name_en": "Occupancy costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Raumkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4210",
+    "name_de": "Miete",
+    "name_en": "Rent",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Raumkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4240",
+    "name_de": "Gas, Strom, Wasser",
+    "name_en": "Gas, electricity, water",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Raumkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4250",
+    "name_de": "Reinigung",
+    "name_en": "Cleaning",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Raumkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4320",
+    "name_de": "Gewerbesteuer",
+    "name_en": "Trade tax",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Steuern, Versicherungen, Beiträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "4360",
+    "name_de": "Versicherungen",
+    "name_en": "Insurance",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Steuern, Versicherungen, Beiträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "4380",
+    "name_de": "Beiträge",
+    "name_en": "Membership fees and dues",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Steuern, Versicherungen, Beiträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "4500",
+    "name_de": "Fahrzeugkosten",
+    "name_en": "Vehicle costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Fahrzeugkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4520",
+    "name_de": "Fahrzeug-Versicherungen",
+    "name_en": "Vehicle insurance",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Fahrzeugkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4530",
+    "name_de": "Laufende Fahrzeug-Betriebskosten",
+    "name_en": "Running vehicle costs (fuel etc.)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Fahrzeugkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4570",
+    "name_de": "Mietleasing Kfz",
+    "name_en": "Vehicle leasing",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Fahrzeugkosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4600",
+    "name_de": "Werbekosten",
+    "name_en": "Advertising",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Werbe-, Bewirtungs- und Reisekosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4630",
+    "name_de": "Geschenke abzugsfähig ohne § 37b EStG",
+    "name_en": "Gifts, deductible",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Werbe-, Bewirtungs- und Reisekosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4650",
+    "name_de": "Bewirtungskosten",
+    "name_en": "Business entertainment (70% deductible)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Werbe-, Bewirtungs- und Reisekosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4654",
+    "name_de": "Nicht abzugsfähige Bewirtungskosten",
+    "name_en": "Non-deductible entertainment (30%)",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Werbe-, Bewirtungs- und Reisekosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4660",
+    "name_de": "Reisekosten Arbeitnehmer",
+    "name_en": "Travel expenses, employees",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Werbe-, Bewirtungs- und Reisekosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4670",
+    "name_de": "Reisekosten Unternehmer",
+    "name_en": "Travel expenses, owner",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Werbe-, Bewirtungs- und Reisekosten",
+    "is_core": true
+  },
+  {
+    "account_nr": "4800",
+    "name_de": "Reparaturen und Instandhaltungen von technischen Anlagen und Maschinen",
+    "name_en": "Repairs and maintenance of machinery",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Reparaturen, Leasing, Abschreibungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4806",
+    "name_de": "Wartungskosten für Hard- und Software",
+    "name_en": "Hardware and software maintenance",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Reparaturen, Leasing, Abschreibungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4822",
+    "name_de": "Abschreibungen auf immaterielle Vermögensgegenstände",
+    "name_en": "Amortisation of intangible assets",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Reparaturen, Leasing, Abschreibungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4830",
+    "name_de": "Abschreibungen auf Sachanlagen (ohne AfA auf Fahrzeuge und Gebäude)",
+    "name_en": "Depreciation of fixed assets",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Reparaturen, Leasing, Abschreibungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4855",
+    "name_de": "Sofortabschreibung GWG",
+    "name_en": "Immediate write-off of low-value assets",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Reparaturen, Leasing, Abschreibungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4900",
+    "name_de": "Sonstige betriebliche Aufwendungen",
+    "name_en": "Other operating expenses",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4910",
+    "name_de": "Porto",
+    "name_en": "Postage",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4920",
+    "name_de": "Telefon",
+    "name_en": "Telephone",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4930",
+    "name_de": "Bürobedarf",
+    "name_en": "Office supplies",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4940",
+    "name_de": "Zeitschriften, Bücher, digitale Medien (Fachliteratur)",
+    "name_en": "Magazines, books, digital media",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4945",
+    "name_de": "Fortbildungskosten",
+    "name_en": "Training costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4950",
+    "name_de": "Rechts- und Beratungskosten",
+    "name_en": "Legal and consulting fees",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4955",
+    "name_de": "Buchführungskosten",
+    "name_en": "Bookkeeping costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4957",
+    "name_de": "Abschluss- und Prüfungskosten",
+    "name_en": "Year-end and audit costs",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4964",
+    "name_de": "Aufwendungen für die zeitlich befristete Überlassung von Rechten (Lizenzen, Konzessionen)",
+    "name_en": "Licence fees for temporary use of rights",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4970",
+    "name_de": "Nebenkosten des Geldverkehrs",
+    "name_en": "Bank charges",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4980",
+    "name_de": "Sonstiger Betriebsbedarf",
+    "name_en": "Other operating supplies",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "4985",
+    "name_de": "Werkzeuge und Kleingeräte",
+    "name_en": "Tools and small equipment",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "4",
+    "group": "Sonstige betriebliche Aufwendungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "7050",
+    "name_de": "Unfertige Erzeugnisse (Bestand)",
+    "name_en": "Work in progress (inventory)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "7",
+    "group": "Bestände an Erzeugnissen",
+    "is_core": true
+  },
+  {
+    "account_nr": "7100",
+    "name_de": "Fertige Erzeugnisse und Waren (Bestand)",
+    "name_en": "Finished goods and merchandise (inventory)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "7",
+    "group": "Bestände an Erzeugnissen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8100",
+    "name_de": "Steuerfreie Umsätze § 4 Nr.8 ff. UStG",
+    "name_en": "VAT-exempt sales (§ 4 No. 8 ff.)",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": "8104",
+    "class": "8",
+    "group": "Steuerfreie Umsätze und Sonderfälle",
+    "is_core": true
+  },
+  {
+    "account_nr": "8120",
+    "name_de": "Steuerfreie Umsätze § 4 Nr. 1a UStG",
+    "name_en": "VAT-exempt export sales (§ 4 No. 1a)",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Steuerfreie Umsätze und Sonderfälle",
+    "is_core": true
+  },
+  {
+    "account_nr": "8125",
+    "name_de": "Steuerfreie innergemeinschaftliche Lieferungen § 4 Nr.1 b UStG",
+    "name_en": "VAT-exempt intra-EU supplies",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Steuerfreie Umsätze und Sonderfälle",
+    "is_core": true
+  },
+  {
+    "account_nr": "8195",
+    "name_de": "Erlöse als Kleinunternehmer i.S.d. § 19 Abs. 1 UStG",
+    "name_en": "Revenue as a small business (no VAT, § 19)",
+    "flag": null,
+    "flags": [],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Steuerfreie Umsätze und Sonderfälle",
+    "is_core": true
+  },
+  {
+    "account_nr": "8300",
+    "name_de": "Erlöse 7 % USt",
+    "name_en": "Revenue 7% VAT",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": "8309",
+    "class": "8",
+    "group": "Erlöse 0 %, 7 % und Auslandsleistungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8336",
+    "name_de": "Erlöse aus im anderen EU-Land steuerpflichtigen sonstigen Leistungen, für die der Leistungsempfänger die Umsatzsteuer schuldet",
+    "name_en": "Revenue from services taxable in another EU country (reverse charge)",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Erlöse 0 %, 7 % und Auslandsleistungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8338",
+    "name_de": "Erlöse aus im Drittland steuerbaren Leistungen, im Inland nicht steuerbare Umsätze",
+    "name_en": "Revenue from services taxable outside the EU",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Erlöse 0 %, 7 % und Auslandsleistungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8400",
+    "name_de": "Erlöse 19% USt",
+    "name_en": "Revenue 19% VAT",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Erlöse 19 % USt",
+    "is_core": true
+  },
+  {
+    "account_nr": "8519",
+    "name_de": "Provisionsumsätze 19 % USt",
+    "name_en": "Commission revenue 19% VAT",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Provisionen, Nebenerlöse, Sonderbetriebseinnahmen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8611",
+    "name_de": "Verrechnete sonstige Sachbezüge aus Fahrzeug-Gestellung 19% USt",
+    "name_en": "Company car provided to staff, benefit in kind 19% VAT",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Sonstige Erlöse und Sachbezüge",
+    "is_core": true
+  },
+  {
+    "account_nr": "8736",
+    "name_de": "Gewährte Skonti 19 % USt",
+    "name_en": "Cash discounts granted, 19% VAT",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "UK",
+    "range_end": null,
+    "class": "8",
+    "group": "Erlösschmälerungen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8800",
+    "name_de": "Erlöse aus Verkäufen Sachanlagevermögen (bei Buchverlust)",
+    "name_en": "Proceeds from sale of fixed assets (at a loss)",
+    "flag": null,
+    "flags": [],
+    "program_link": null,
+    "range_end": null,
+    "class": "8",
+    "group": "Erlöse aus Anlagenverkäufen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8820",
+    "name_de": "Erlöse aus Verkäufen Sachanlagevermögen 19 % USt (bei Buchgewinn)",
+    "name_en": "Proceeds from sale of fixed assets, 19% VAT (at a gain)",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "U",
+    "range_end": "8825",
+    "class": "8",
+    "group": "Erlöse aus Anlagenverkäufen",
+    "is_core": true
+  },
+  {
+    "account_nr": "8900",
+    "name_de": "Unentgeltliche Wertabgaben",
+    "name_en": "Withdrawals for private purposes",
+    "flag": null,
+    "flags": [],
+    "program_link": "K",
+    "range_end": null,
+    "class": "8",
+    "group": "Unentgeltliche Wertabgaben",
+    "is_core": true
+  },
+  {
+    "account_nr": "8921",
+    "name_de": "Verwendung von Gegenständen für Zwecke außerhalb des Unternehmens 19 % USt (Fahrzeug-Nutzung)",
+    "name_en": "Private use of business vehicle, 19% VAT",
+    "flag": "AM",
+    "flags": [
+      "AM"
+    ],
+    "program_link": "U",
+    "range_end": null,
+    "class": "8",
+    "group": "Unentgeltliche Wertabgaben",
+    "is_core": true
+  },
+  {
+    "account_nr": "9000",
+    "name_de": "Saldenvorträge, Sachkonten",
+    "name_en": "Opening balances, general ledger",
+    "flag": "V",
+    "flags": [
+      "V"
+    ],
+    "program_link": null,
+    "range_end": "9001",
+    "class": "9",
+    "group": "Saldenvorträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "9008",
+    "name_de": "Saldenvorträge, Debitoren",
+    "name_en": "Opening balances, customers",
+    "flag": "V",
+    "flags": [
+      "V"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "9",
+    "group": "Saldenvorträge",
+    "is_core": true
+  },
+  {
+    "account_nr": "9009",
+    "name_de": "Saldenvorträge, Kreditoren",
+    "name_en": "Opening balances, suppliers",
+    "flag": "V",
+    "flags": [
+      "V"
+    ],
+    "program_link": null,
+    "range_end": null,
+    "class": "9",
+    "group": "Saldenvorträge",
+    "is_core": true
+  }
+]

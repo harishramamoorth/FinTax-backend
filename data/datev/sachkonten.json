@@ -1,0 +1,11 @@
+{
+  "verified": false,
+  "file_type": "Sachkontenbeschriftungen",
+  "filename_pattern": "EXTF_Sachkonten_{timestamp}_{year}.csv",
+  "delimiter": ";",
+  "encoding": "cp1252",
+  "line_terminator": "\r\n",
+  "metadata_header": [],
+  "column_headers": [],
+  "row_fields": []
+}
