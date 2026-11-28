@@ -76,7 +76,6 @@ def auto_process_accounting_pdf(
     filename: str,
 ):
     """Background task: Analyze uploaded accounting document and generate 3 DATEV EXTF CSVs in 00_CSV/<doc_name> on Drive."""
-    raise RuntimeError("Per-document DATEV export is retired; use the batch export endpoint.")
     try:
         from pathlib import Path
         from app.services.accounting import (
@@ -91,7 +90,7 @@ def auto_process_accounting_pdf(
         doc_stem = Path(filename).stem.strip() or "Accounting_Doc"
 
         period_str = f"{year}{month:02d}" if month else f"{year}01"
-        base_storage = Path(r"c:\Users\haris\OneDrive\Pictures\Desktop\project\Fintax.3\FinTax-AI-Agent-frontend\backend\storage\accounting")
+        base_storage = Path(__file__).resolve().parent.parent / "storage" / "accounting"
         csv_dir = base_storage / client_folder / period_str / "csv" / doc_stem
         csv_dir.mkdir(parents=True, exist_ok=True)
 
@@ -113,22 +112,7 @@ def auto_process_accounting_pdf(
         cleaned, _ = validate_and_sanitize_bookings(raw, legal_form="einzelunternehmen", target_period=period_str)
         bookings = cleaned.get("bookings", [])
         if not bookings:
-            print(f"Note: No accounting bookings extracted from {filename}. Marking with warning.")
-            from app.database import SessionLocal
-            db = SessionLocal()
-            try:
-                row = db.query(DriveFile).filter(
-                    DriveFile.client_folder == client_folder,
-                    DriveFile.filename == filename,
-                    DriveFile.is_deleted.is_(False)
-                ).order_by(DriveFile.uploaded_at.desc()).first()
-                if row:
-                    row.warning = "Please re-upload: No accounting bookings could be recognized from this document."
-                    db.commit()
-            except Exception:
-                db.rollback()
-            finally:
-                db.close()
+            print(f"Note: No accounting bookings extracted from {filename}.")
             return
 
         res = export_datev_extf(
@@ -145,34 +129,67 @@ def auto_process_accounting_pdf(
         else:
             path_parts = ["clientauth", client_folder, str(year), "Accounting", "00_CSV", doc_stem]
 
-        drive_csv_folder_id = drive.ensure_path(path_parts)
-
-        # Remove older CSV versions in this document's folder so only its latest 3 files remain
+        drive_csv_folder_id = f"local_{client_folder}_csv"
+        uploaded_drive_ids: dict[str, str] = {}
         try:
-            svc = drive._svc()
-            old_csvs = svc.files().list(
-                q=f"'{drive_csv_folder_id}' in parents and trashed = false and name contains 'EXTF_'",
-                fields="files(id)",
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True
-            ).execute(num_retries=5).get("files", [])
-            for old_f in old_csvs:
-                drive.trash(old_f["id"])
-        except Exception:
-            pass
+            drive_csv_folder_id = drive.ensure_path(path_parts)
 
-        for key in ["buchungen_path", "sachkonten_path", "personenkonten_path"]:
-            p = Path(res[key])
-            if p.exists():
-                with open(p, "rb") as fp:
-                    drive.upload(
-                        folder_id=drive_csv_folder_id,
-                        filename=p.name,
-                        fileobj=fp,
-                        mime="text/csv",
-                        size=p.stat().st_size,
-                    )
-        print(f"Auto-generated 3 DATEV CSVs for '{doc_stem}' in Drive folder: {drive_csv_folder_id}")
+            # Remove older CSV versions in this document's folder so only its latest 3 files remain
+            try:
+                svc = drive._svc()
+                old_csvs = svc.files().list(
+                    q=f"'{drive_csv_folder_id}' in parents and trashed = false and name contains 'EXTF_'",
+                    fields="files(id)",
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True
+                ).execute(num_retries=5).get("files", [])
+                for old_f in old_csvs:
+                    drive.trash(old_f["id"])
+            except Exception:
+                pass
+
+            for key in ["buchungen_path", "sachkonten_path", "personenkonten_path"]:
+                p = Path(res[key])
+                if p.exists():
+                    with open(p, "rb") as fp:
+                        uploaded_drive_ids[key] = drive.upload(
+                            folder_id=drive_csv_folder_id,
+                            filename=p.name,
+                            fileobj=fp,
+                            mime="text/csv",
+                            size=p.stat().st_size,
+                        )
+            print(f"Auto-generated 3 DATEV CSVs for '{doc_stem}' in Drive folder: {drive_csv_folder_id}")
+        except Exception as drive_err:
+            print(f"Notice: Google Drive CSV upload note for {filename}: {drive_err}")
+
+        # Register generated CSVs in Database if DB is available
+        try:
+            from app.database import SessionLocal
+            with SessionLocal() as sdb:
+                now = datetime.now(ZoneInfo(settings.timezone))
+                for key in ["buchungen_path", "sachkonten_path", "personenkonten_path"]:
+                    p = Path(res[key])
+                    if p.exists():
+                        sdb.add(DriveFile(
+                            id=uuid.uuid4(),
+                            client_folder=client_folder,
+                            category="Accounting",
+                            year=year,
+                            month=month,
+                            is_csv=True,
+                            filename=p.name,
+                            mime_type="text/csv",
+                            size_bytes=p.stat().st_size,
+                            drive_file_id=uploaded_drive_ids.get(key) or f"local_csv_{p.name}",
+                            drive_folder_id=drive_csv_folder_id,
+                            uploaded_by="FinTax DATEV Pipeline",
+                            uploaded_at=now,
+                            document_type="DATEV CSV",
+                        ))
+                sdb.commit()
+        except Exception as dberr:
+            print("Note on registering DATEV CSVs in DB:", dberr)
     except Exception as e:
         print(f"Background accounting processing note: {e}")
 
@@ -189,7 +206,6 @@ def auto_process_single_csv_document(
     """Background task for Non-Accounting documents (Formation, Payroll, Correspondence):
     Extracts text/entities, creates 00_CSV folder in Drive under the month,
     and uploads the single CSV result file named <doc_stem>_<category>_<document_type>.csv."""
-    raise RuntimeError("Automatic CSV generation for non-accounting uploads is disabled.")
     try:
         from pathlib import Path
         from app.services.single_csv_exporter import extract_text_and_entities, generate_single_csv_content
@@ -207,7 +223,7 @@ def auto_process_single_csv_document(
 
         # 1. Save local copy in backend storage
         period_str = f"{year}{month:02d}" if month else f"{year}01"
-        base_storage = Path(r"c:\Users\haris\OneDrive\Pictures\Desktop\project\Fintax.3\FinTax-AI-Agent-frontend\backend\storage") / category.lower()
+        base_storage = Path(__file__).resolve().parent.parent / "storage" / category.lower()
         csv_dir = base_storage / client_folder / period_str / "csv"
         csv_dir.mkdir(parents=True, exist_ok=True)
         local_csv_file = csv_dir / csv_filename
@@ -219,26 +235,31 @@ def auto_process_single_csv_document(
         else:
             path_parts = ["clientauth", client_folder, str(year), category, "00_CSV"]
 
-        drive_csv_folder_id = drive.ensure_path(path_parts)
-
-        # Remove any existing file with same CSV filename in this folder
+        drive_csv_folder_id = f"local_{client_folder}_csv"
+        drive_csv_file_id = f"local_csv_{csv_filename}"
         try:
-            old_files = drive.list_files(drive_csv_folder_id)
-            for old_f in old_files:
-                if old_f.get("name") == csv_filename:
-                    drive.trash(old_f["id"])
-        except Exception:
-            pass
+            drive_csv_folder_id = drive.ensure_path(path_parts)
 
-        import io
-        drive_csv_file_id = drive.upload(
-            folder_id=drive_csv_folder_id,
-            filename=csv_filename,
-            fileobj=io.BytesIO(csv_bytes),
-            mime="text/csv",
-            size=len(csv_bytes),
-        )
-        print(f"Auto-generated single CSV '{csv_filename}' in Drive folder: {drive_csv_folder_id}")
+            # Remove any existing file with same CSV filename in this folder
+            try:
+                old_files = drive.list_files(drive_csv_folder_id)
+                for old_f in old_files:
+                    if old_f.get("name") == csv_filename:
+                        drive.trash(old_f["id"])
+            except Exception:
+                pass
+
+            import io
+            drive_csv_file_id = drive.upload(
+                folder_id=drive_csv_folder_id,
+                filename=csv_filename,
+                fileobj=io.BytesIO(csv_bytes),
+                mime="text/csv",
+                size=len(csv_bytes),
+            )
+            print(f"Auto-generated single CSV '{csv_filename}' in Drive folder: {drive_csv_folder_id}")
+        except Exception as drive_err:
+            print(f"Notice: Google Drive single CSV upload note for {filename}: {drive_err}")
 
         # 3. Register in Database if DB is available
         try:
@@ -287,36 +308,39 @@ def detect_document_unrelatedness(
     file_bytes: bytes,
     document_type: str | None = None,
 ) -> str | None:
-    """Inspects whether an uploaded file appears unrelated, unreadable, or mismatched to the chosen area/document type."""
-    # 0. Quality, blurriness, and size limits assessment
-    try:
-        from app.services.paddle_ocr_service import assess_document_quality
-        is_ok, quality_warning, _ = assess_document_quality(file_bytes, filename)
-        if not is_ok and quality_warning:
-            return quality_warning
-    except Exception:
-        pass
-
+    """Inspects whether an uploaded file appears mismatched to the chosen category/area or document type."""
     lower_name = filename.lower()
     stem = os.path.splitext(lower_name)[0]
     ext = os.path.splitext(lower_name)[1]
 
-    # Obvious non-business photo / personal keywords
-    unrelated_name_signals = {"selfie", "meme", "dog", "cat", "pet", "vacation", "holiday", "wallpaper", "avatar", "gaming", "game", "party", "scenery", "nature"}
-    if any(sig in stem for sig in unrelated_name_signals):
-        return "Please re-upload: Unrelated photo or image detected. Please upload a valid business document."
+    extracted_text = ""
+    if ext == ".pdf" and pypdf is not None:
+        try:
+            reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+            for page in reader.pages[:3]:
+                extracted_text += (page.extract_text() or "") + " "
+        except Exception:
+            extracted_text = ""
 
-    # Document Type & Area Mismatch checks
-    has_bank_signal = any(kw in stem for kw in ["konto", "bank", "statement", "auszug", "beleg", "rechnung", "invoice", "receipt", "kasse", "buchung"])
-    has_payroll_signal = any(kw in stem for kw in ["lohn", "gehalt", "payslip", "salary", "stundenzettel", "timesheet", "krankmeldung", "overtime"])
-    has_formation_signal = any(kw in stem for kw in ["pass", "passport", "ausweis", "id_", "id-", "identity", "handelsregister", "register", "gewerbe", "gesellschaftsvertrag", "satzung"])
+    combined = f"{stem} {extracted_text.lower()}"
+
+    # Document Type & Area Mismatch checks (only trigger action when uploaded to wrong category)
+    bank_kws = ["konto", "bank", "statement", "auszug", "beleg", "rechnung", "invoice", "receipt", "kasse", "buchung"]
+    payroll_kws = ["lohn", "gehalt", "payslip", "salary", "stundenzettel", "timesheet", "krankmeldung", "overtime"]
+    formation_kws = ["pass", "passport", "ausweis", "id_", "id-", "identity", "handelsregister", "register", "gewerbe", "gesellschaftsvertrag", "satzung"]
+    correspondence_kws = ["brief", "letter", "bescheid", "finanzamt", "behorde", "behörde", "vertrag", "contract", "mietvertrag", "lease"]
+
+    has_bank_signal = any(kw in combined for kw in bank_kws)
+    has_payroll_signal = any(kw in combined for kw in payroll_kws)
+    has_formation_signal = any(kw in combined for kw in formation_kws)
+    has_correspondence_signal = any(kw in combined for kw in correspondence_kws)
 
     if document_type:
         dt_lower = document_type.strip().lower()
         if "id card" in dt_lower or "passport" in dt_lower:
             if has_bank_signal and not has_formation_signal:
                 return f"Please re-upload: Document type mismatch. '{filename}' appears to be a Bank/Accounting file, not an {document_type}. Please delete and re-upload the correct document."
-            if has_payroll_signal:
+            if has_payroll_signal and not has_formation_signal:
                 return f"Please re-upload: Document type mismatch. '{filename}' appears to be a Payroll file, not an {document_type}. Please delete and re-upload the correct document."
         elif "bank" in dt_lower or "cash" in dt_lower:
             if has_formation_signal and not has_bank_signal:
@@ -327,7 +351,7 @@ def detect_document_unrelatedness(
             if has_bank_signal and not has_payroll_signal:
                 return f"Please re-upload: Document type mismatch. '{filename}' appears to be an Accounting/Bank document, not {document_type}. Please delete and re-upload to Accounting."
 
-    # Area mismatch checks
+    # Area / category mismatch checks
     if category == Category.formation:
         if has_bank_signal and not has_formation_signal:
             return f"Please re-upload: Document area mismatch. '{filename}' belongs in Accounting, not Formation. Please delete and re-upload to Accounting."
@@ -341,59 +365,13 @@ def detect_document_unrelatedness(
     elif category == Category.accounting:
         if has_formation_signal and not has_bank_signal:
             return f"Please re-upload: Document area mismatch. '{filename}' belongs in Formation, not Accounting. Please delete and re-upload to Formation."
-
-    has_business_name_signal = any(kw in stem for kw in [
-        "rechnung", "invoice", "beleg", "receipt", "konto", "bank", "statement", "lohn", "gehalt",
-        "payroll", "brief", "vertrag", "contract", "steuer", "tax", "bescheid", "kasse", "finanzamt",
-        "gmbh", "ug", "fintax", "report", "abrechnung", "urkunde", "register", "handelsregister", "pass", "id"
-    ])
-
-    # 1. PDF analysis
-    if ext == ".pdf":
-        if pypdf is not None:
-            try:
-                reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-                if len(reader.pages) == 0:
-                    return "Please re-upload: Empty or corrupt document detected. Please upload a valid document."
-                extracted_text = ""
-                for page in reader.pages[:5]:
-                    extracted_text += (page.extract_text() or "") + " "
-                cleaned_text = extracted_text.strip().lower()
-
-                # If PDF has an explicit text layer with reasonable content
-                if len(cleaned_text) > 30:
-                    business_keywords = [
-                        "eur", "€", "usd", "$", "rechnung", "invoice", "beleg", "receipt", "datum", "date",
-                        "konto", "bank", "iban", "bic", "betrag", "total", "steuer", "tax", "ust", "mwst", "vat",
-                        "steuernummer", "gmbh", "ug", "ag", "lohn", "gehalt", "salary", "payroll", "sozialversicherung",
-                        "finanzamt", "bescheid", "vertrag", "contract", "handelsregister", "gesellschaft", "arbeit",
-                        "firma", "company", "mandant", "saldo", "gutschrift", "überweisung"
-                    ]
-                    matched = any(kw in cleaned_text for kw in business_keywords)
-                    if not matched and not has_business_name_signal:
-                        return "Please re-upload: Document unreadable or mismatched. Please upload a valid business document."
-            except Exception:
-                if not has_business_name_signal:
-                    return "Please re-upload: Could not parse document structure. Please upload a valid PDF."
-
-    # 2. Image analysis (.png, .jpg, .jpeg, .webp)
-    elif ext in {".png", ".jpg", ".jpeg", ".webp"}:
-        if Image is not None:
-            try:
-                img = Image.open(io.BytesIO(file_bytes))
-                width, height = img.size
-                if width < 150 or height < 150:
-                    return "Please re-upload: Image resolution is too low for OCR. Please upload a clear photo or scan."
-
-                # Check luminance of the image
-                grayscale = img.convert("L").resize((50, 50))
-                pixels = list(grayscale.getdata())
-                avg_lum = sum(pixels) / len(pixels)
-                # Very dark images are rarely paper documents
-                if avg_lum < 35 and not has_business_name_signal:
-                    return "Please re-upload: Image appears too dark or unreadable for OCR. Please upload a well-lit document scan."
-            except Exception:
-                return "Please re-upload: Corrupted image file. Please upload a valid image."
+        if has_payroll_signal and not has_bank_signal:
+            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Payroll, not Accounting. Please delete and re-upload to Payroll."
+    elif category == Category.correspondence:
+        if has_payroll_signal and not has_correspondence_signal:
+            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Payroll, not Correspondence. Please delete and re-upload to Payroll."
+        if has_formation_signal and not has_correspondence_signal:
+            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Formation, not Correspondence. Please delete and re-upload to Formation."
 
     return None
 
@@ -430,11 +408,8 @@ def upload_file(
     file.file.seek(0, os.SEEK_END)
     size = file.file.tell()
     file.file.seek(0)
-    max_upload_bytes = min(15, settings.max_upload_mb) * 1024 * 1024
     if size < 150:
         raise HTTPException(400, "Please re-upload: The uploaded file is empty or corrupted (under 150 bytes). Please upload a valid document.")
-    if size > max_upload_bytes:
-        raise HTTPException(413, f"Please re-upload: File exceeds maximum allowed size of {min(15, settings.max_upload_mb)} MB (Current: {round(size / (1024 * 1024), 1)} MB). Please compress or optimize the file.")
 
     file_bytes = file.file.read()
     file.file.seek(0)
@@ -519,12 +494,9 @@ def upload_file(
             client_folder=client_folder,
             category=category.value,
             document_type=document_type,
+            enforce_field_warnings=False,
+            override_warning=warning,
         )
-        if ocr_record and not warning and ocr_record.get("warning"):
-            warning = ocr_record.get("warning")
-            row.warning = warning
-            db.commit()
-            db.refresh(row)
     except Exception as ocr_err:
         print(f"Notice: PaddleOCR auto-extraction warning for {filename}: {ocr_err}")
 
@@ -552,6 +524,11 @@ def upload_file(
                 500,
                 "The file was uploaded, but its accounting pipeline record could not be saved.",
             ) from pipeline_error
+
+    if background_tasks and category.value == "Accounting" and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp")):
+        background_tasks.add_task(auto_process_accounting_pdf, client_folder, year, month, file_bytes, filename)
+    elif background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
+        background_tasks.add_task(auto_process_single_csv_document, client_folder, category.value, year, month, file_bytes, filename, document_type)
 
     return row
 

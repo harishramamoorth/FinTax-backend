@@ -465,11 +465,9 @@ def assess_document_quality(file_bytes: bytes, filename: str) -> tuple[bool, str
     Returns (is_acceptable, warning_message, quality_score).
     """
     size = len(file_bytes)
-    # File limits
+    # File limits (only reject empty/corrupted files; no maximum size limit)
     if size < 150:
         return False, "Please re-upload: The uploaded file is empty or corrupted (under 150 bytes). Please upload a valid document.", 0.0
-    if size > 15 * 1024 * 1024:
-        return False, f"Please re-upload: File exceeds maximum allowed size of 15 MB (Current: {round(size / (1024 * 1024), 1)} MB). Please compress or optimize the file.", 0.0
 
     lower = filename.lower()
     ext = os.path.splitext(lower)[1]
@@ -796,6 +794,8 @@ def extract_with_paddle_ocr(
     client_folder: str = "",
     category: str = "Accounting",
     document_type: str | None = None,
+    enforce_field_warnings: bool = True,
+    override_warning: str | None = None,
 ) -> dict[str, Any]:
     """
     Main extraction pipeline:
@@ -854,13 +854,19 @@ def extract_with_paddle_ocr(
     entities = extract_entities_from_text(full_text, filename, category=category)
     val_status = validate_ocr_entities(entities, category=category, raw_text=full_text, filename=filename)
 
-    final_warning = qual_warning or val_status.get("warning")
-    if not is_qual_ok:
-        status = "Needs Re-upload / Unreadable"
-    elif not val_status["is_complete"]:
-        status = "Needs Re-upload / Missing Required Fields"
+    if enforce_field_warnings:
+        final_warning = override_warning or qual_warning or val_status.get("warning")
+        if override_warning:
+            status = "Needs Re-upload / Wrong Category"
+        elif not is_qual_ok:
+            status = "Needs Re-upload / Unreadable"
+        elif not val_status["is_complete"]:
+            status = "Needs Re-upload / Missing Required Fields"
+        else:
+            status = "Completed & Verified"
     else:
-        status = "Completed & Verified"
+        final_warning = override_warning
+        status = "Needs Re-upload / Wrong Category" if override_warning else "Completed & Verified"
 
     now = datetime.now().isoformat()
     record_id = f"ocr-{uuid.uuid4().hex[:10]}"

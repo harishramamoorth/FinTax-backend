@@ -214,7 +214,7 @@ class TestPaddleOcrWorkflow(unittest.TestCase):
         print(f"PASS: test_09_low_resolution_image (Quality check caught low-res image)")
 
     def test_10_file_size_limitation_enforced(self):
-        """Verify file upload limitation (15 MB maximum and under 150 bytes minimum)."""
+        """Verify under 150 bytes is rejected while files over 15 MB have no maximum size limit."""
         tiny_data = b"tiny"
         files = {"file": ("empty.pdf", tiny_data, "application/pdf")}
         data = {
@@ -225,6 +225,84 @@ class TestPaddleOcrWorkflow(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertIn("under 150 bytes", res.json()["detail"])
         print("PASS: test_10_file_size_limitation_enforced (Under 150 bytes rejected)")
+
+    def test_11_large_upload_and_wrong_category_only_action(self):
+        """Verify large (>15MB) uploads succeed and action warning only triggers on wrong category."""
+        # 1. Normal Accounting upload > 15MB with incomplete text -> NO warning, 201 Created
+        large_content = b"%PDF-1.4\nSample receipt content without all regex fields\n" + (b"0" * (16 * 1024 * 1024))
+        res_large = self.client.post(
+            "/api/files/upload",
+            data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Bank statements"},
+            files={"file": ("Bank_Statement_Large.pdf", large_content, "application/pdf")},
+        )
+        self.assertIn(res_large.status_code, [200, 201])
+        large_json = res_large.json()
+        self.assertIsNone(large_json.get("warning"))
+
+        # Clean up large uploaded record
+        if large_json.get("id"):
+            self.client.delete(f"/api/files/{large_json['id']}", headers={"x-user-role": "admin"})
+
+        # 2. Wrong category upload (Bank statement uploaded to Formation) -> warning MUST trigger
+        wrong_cat_content = b"%PDF-1.4\nDeutsche Bank Kontoauszug\n" + (b" " * 200)
+        res_wrong = self.client.post(
+            "/api/files/upload",
+            data={"client_folder": "07_002_haris", "category": "Formation", "document_type": "ID card / Passport"},
+            files={"file": ("Kontoauszug_Feb2026.pdf", wrong_cat_content, "application/pdf")},
+        )
+        self.assertIn(res_wrong.status_code, [200, 201])
+        wrong_json = res_wrong.json()
+        self.assertIsNotNone(wrong_json.get("warning"))
+        self.assertIn("mismatch", wrong_json["warning"].lower())
+
+        if wrong_json.get("id"):
+            self.client.delete(f"/api/files/{wrong_json['id']}", headers={"x-user-role": "admin"})
+
+        print("PASS: test_11_large_upload_and_wrong_category_only_action")
+
+    def test_12_csv_generated_on_upload(self):
+        """Verify uploading Accounting and Non-Accounting files generates CSV files."""
+        from pathlib import Path
+
+        acc_pdf = (
+            b"%PDF-1.4\n"
+            b"Rechnungsaussteller: CSV Test Lieferant GmbH\n"
+            b"Rechnungsnummer: RE-CSV-100\n"
+            b"Datum: 2026-03-10\n"
+            b"Gesamtbetrag: 238,00 EUR\n"
+        ) + (b" " * 100)
+        res_acc = self.client.post(
+            "/api/files/upload",
+            data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Bank statements", "year": "2026", "month": "3"},
+            files={"file": ("CSV_Test_Bank.pdf", acc_pdf, "application/pdf")},
+        )
+        self.assertIn(res_acc.status_code, [200, 201])
+        acc_csv_dir = Path(__file__).resolve().parent.parent / "storage" / "accounting" / "07_002_haris" / "202603" / "csv" / "CSV_Test_Bank"
+        self.assertTrue(acc_csv_dir.exists())
+        self.assertTrue(any(p.name.startswith("EXTF_Buchungen_") and p.suffix == ".csv" for p in acc_csv_dir.iterdir()))
+
+        pay_pdf = (
+            b"%PDF-1.4\n"
+            b"Lohnabrechnung Muster GmbH\n"
+            b"Brutto: 3500,00 EUR\n"
+        ) + (b" " * 150)
+        res_pay = self.client.post(
+            "/api/files/upload",
+            data={"client_folder": "07_002_haris", "category": "Payroll", "document_type": "Payslips", "year": "2026", "month": "3"},
+            files={"file": ("Lohn_Maerz_2026.pdf", pay_pdf, "application/pdf")},
+        )
+        self.assertIn(res_pay.status_code, [200, 201])
+        pay_csv_file = Path(__file__).resolve().parent.parent / "storage" / "payroll" / "07_002_haris" / "202603" / "csv" / "Lohn_Maerz_2026_Payroll_Payslips.csv"
+        self.assertTrue(pay_csv_file.exists())
+
+        if res_acc.json().get("id"):
+            self.client.delete(f"/api/files/{res_acc.json()['id']}", headers={"x-user-role": "admin"})
+        if res_pay.json().get("id"):
+            self.client.delete(f"/api/files/{res_pay.json()['id']}", headers={"x-user-role": "admin"})
+        import shutil
+        shutil.rmtree(acc_csv_dir, ignore_errors=True)
+        pay_csv_file.unlink(missing_ok=True)
+        print("PASS: test_12_csv_generated_on_upload")
 
 
 if __name__ == "__main__":
