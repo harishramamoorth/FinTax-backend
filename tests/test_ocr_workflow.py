@@ -260,49 +260,248 @@ class TestPaddleOcrWorkflow(unittest.TestCase):
 
         print("PASS: test_11_large_upload_and_wrong_category_only_action")
 
-    def test_12_csv_generated_on_upload(self):
-        """Verify uploading Accounting and Non-Accounting files generates CSV files."""
-        from pathlib import Path
-
-        acc_pdf = (
-            b"%PDF-1.4\n"
-            b"Rechnungsaussteller: CSV Test Lieferant GmbH\n"
-            b"Rechnungsnummer: RE-CSV-100\n"
-            b"Datum: 2026-03-10\n"
-            b"Gesamtbetrag: 238,00 EUR\n"
-        ) + (b" " * 100)
-        res_acc = self.client.post(
-            "/api/files/upload",
-            data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Bank statements", "year": "2026", "month": "3"},
-            files={"file": ("CSV_Test_Bank.pdf", acc_pdf, "application/pdf")},
-        )
-        self.assertIn(res_acc.status_code, [200, 201])
-        acc_csv_dir = Path(__file__).resolve().parent.parent / "storage" / "accounting" / "07_002_haris" / "202603" / "csv" / "CSV_Test_Bank"
-        self.assertTrue(acc_csv_dir.exists())
-        self.assertTrue(any(p.name.startswith("EXTF_Buchungen_") and p.suffix == ".csv" for p in acc_csv_dir.iterdir()))
-
-        pay_pdf = (
-            b"%PDF-1.4\n"
-            b"Lohnabrechnung Muster GmbH\n"
-            b"Brutto: 3500,00 EUR\n"
-        ) + (b" " * 150)
-        res_pay = self.client.post(
-            "/api/files/upload",
-            data={"client_folder": "07_002_haris", "category": "Payroll", "document_type": "Payslips", "year": "2026", "month": "3"},
-            files={"file": ("Lohn_Maerz_2026.pdf", pay_pdf, "application/pdf")},
-        )
-        self.assertIn(res_pay.status_code, [200, 201])
-        pay_csv_file = Path(__file__).resolve().parent.parent / "storage" / "payroll" / "07_002_haris" / "202603" / "csv" / "Lohn_Maerz_2026_Payroll_Payslips.csv"
-        self.assertTrue(pay_csv_file.exists())
-
-        if res_acc.json().get("id"):
-            self.client.delete(f"/api/files/{res_acc.json()['id']}", headers={"x-user-role": "admin"})
-        if res_pay.json().get("id"):
-            self.client.delete(f"/api/files/{res_pay.json()['id']}", headers={"x-user-role": "admin"})
+    def test_12_accounting_zero_csv_on_upload_and_three_csv_batch_export(self):
+        """Verify Accounting uploads stage ready_for_export with 0 CSVs and batch export generates 3 EXTF CSVs to 00_CSV."""
+        import csv
+        import io
+        import re
         import shutil
-        shutil.rmtree(acc_csv_dir, ignore_errors=True)
-        pay_csv_file.unlink(missing_ok=True)
-        print("PASS: test_12_csv_generated_on_upload")
+        from pathlib import Path
+        from unittest.mock import patch
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        from app.database import SessionLocal
+        from app.models import Booking, ClientAccount
+        from app.routers.pipeline import require_staff
+        from main import app
+
+        def _make_two_page_receipt_pdf() -> bytes:
+            writer = PdfWriter()
+            pages_text = [
+                (
+                    "Rechnungsaussteller: Telekom Deutschland GmbH",
+                    "Rechnungsnummer: TEL-2026-1101",
+                    "Datum: 2026-11-05",
+                    "MwSt: 19%",
+                    "Gesamtbetrag: 119,00 EUR",
+                ),
+                (
+                    "Rechnungsaussteller: CloudHost Systems GmbH",
+                    "Rechnungsnummer: CH-2026-1102",
+                    "Datum: 2026-11-12",
+                    "MwSt: 7%",
+                    "Gesamtbetrag: 107,00 EUR",
+                ),
+            ]
+            font_dict = DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            })
+            for lines in pages_text:
+                page = writer.add_blank_page(width=595, height=842)
+                page[NameObject("/Resources")] = DictionaryObject({
+                    NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_dict})
+                })
+                commands = ["BT", "/F1 12 Tf", "50 760 Td"]
+                for idx, line in enumerate(lines):
+                    safe_line = line.replace("(", "[").replace(")", "]")
+                    if idx > 0:
+                        commands.append("0 -20 Td")
+                    commands.append(f"({safe_line}) Tj")
+                commands.append("ET")
+                stream = DecodedStreamObject()
+                stream.set_data("\n".join(commands).encode("latin-1"))
+                page[NameObject("/Contents")] = stream
+            buf = io.BytesIO()
+            writer.write(buf)
+            return buf.getvalue()
+
+        class FakeDrive:
+            def __init__(self):
+                self.ensured_paths = []
+                self.uploaded = []
+
+            def ensure_path(self, parts):
+                self.ensured_paths.append(list(parts))
+                return "folder-00-csv"
+
+            def list_files(self, folder_id):
+                return []
+
+            def trash(self, file_id):
+                return None
+
+            def upload(self, folder_id, filename, fileobj, mime, size):
+                content = fileobj.read()
+                self.uploaded.append((folder_id, filename, content, mime, size))
+                return f"drive_{filename}"
+
+        # Ensure default client 07_002_haris exists in test DB
+        db = SessionLocal()
+        try:
+            from app.routers.clients import seed_default_client
+            seed_default_client(db)
+            haris = db.query(ClientAccount).filter(ClientAccount.client_folder == "07_002_haris").first()
+            self.assertIsNotNone(haris)
+            haris_id = str(haris.id)
+            # Clear prior bookings in 2026/11 for clean assertion
+            db.query(Booking).filter(Booking.client_id == haris.id, Booking.year == 2026, Booking.month == 11).delete()
+            db.commit()
+        finally:
+            db.close()
+
+        export_dir = Path(__file__).resolve().parent.parent / "storage" / "datev_exports" / "07_002_haris" / "2026" / "11" / "00_CSV"
+        old_sub_dir = Path(__file__).resolve().parent.parent / "storage" / "accounting" / "07_002_haris" / "202611" / "csv"
+        shutil.rmtree(export_dir, ignore_errors=True)
+        shutil.rmtree(old_sub_dir, ignore_errors=True)
+
+        fake_drive = FakeDrive()
+        app.dependency_overrides[require_staff] = lambda: {"role": "staff"}
+        try:
+            # Step 1: Upload multi-receipt Accounting PDF -> MUST generate 0 CSVs immediately
+            pdf1 = _make_two_page_receipt_pdf()
+            res1 = self.client.post(
+                "/api/files/upload",
+                data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Receipts", "year": "2026", "month": "11"},
+                files={"file": ("112026_Kassebelege.pdf", pdf1, "application/pdf")},
+            )
+            self.assertIn(res1.status_code, [200, 201])
+            self.assertFalse(export_dir.exists())
+            self.assertFalse(old_sub_dir.exists())
+
+            db = SessionLocal()
+            try:
+                staged = db.query(Booking).filter(
+                    Booking.client_folder == "07_002_haris",
+                    Booking.year == 2026,
+                    Booking.month == 11,
+                ).all()
+                self.assertEqual(len(staged), 2)
+                self.assertTrue(all(b.status == "ready_for_export" and b.exported_at is None for b in staged))
+                refs = {b.document_ref for b in staged}
+                self.assertEqual(refs, {"TEL-2026-1101", "CH-2026-1102"})
+                rates = {b.tax_code for b in staged}
+                self.assertEqual(rates, {"9", "8"})
+            finally:
+                db.close()
+
+            # Step 2: Run Export #1 -> 3 EXTF CSVs uploaded to clientauth/07_002_haris/2026/Accounting/11/00_CSV
+            with patch("app.routers.pipeline.drive", fake_drive):
+                exp1 = self.client.post(
+                    "/api/exports",
+                    json={"client_id": haris_id, "year": 2026, "month": 11},
+                )
+            self.assertEqual(exp1.status_code, 200, exp1.text)
+            self.assertIn(["clientauth", "07_002_haris", "2026", "Accounting", "11", "00_CSV"], fake_drive.ensured_paths)
+            self.assertEqual(len(fake_drive.uploaded), 3)
+
+            ts1 = exp1.json()["timestamp"]
+            self.assertRegex(ts1, r"^\d{8}_\d{6}$")
+            uploaded_names1 = sorted(item[1] for item in fake_drive.uploaded)
+            self.assertEqual(
+                uploaded_names1,
+                sorted([
+                    f"EXTF_Buchungen_{ts1}_2026_11.csv",
+                    f"EXTF_Personenkonten_{ts1}_2026.csv",
+                    f"EXTF_Sachkonten_{ts1}_2026.csv",
+                ]),
+            )
+
+            # Verify DATEV technical format (cp1252, semicolon, comma decimals, EXTF row 1 + German headers row 2 + data rows)
+            buch_bytes = next(item[2] for item in fake_drive.uploaded if item[1].startswith("EXTF_Buchungen_"))
+            buch_rows = list(csv.reader(io.StringIO(buch_bytes.decode("cp1252"), newline=""), delimiter=";", quotechar='"'))
+            self.assertEqual(len(buch_rows), 4)  # Row 1 metadata, Row 2 German headers, Rows 3-4 receipts
+            self.assertEqual(buch_rows[0][0], "EXTF")
+            self.assertEqual(buch_rows[1][0], "Umsatz (ohne Soll/Haben-Kz)")
+            self.assertEqual({buch_rows[2][0], buch_rows[3][0]}, {"119,00", "107,00"})
+
+            # Step 3: Export again without new receipts -> blocked (no duplicates)
+            with patch("app.routers.pipeline.drive", fake_drive):
+                exp_empty = self.client.post(
+                    "/api/exports",
+                    json={"client_id": haris_id, "year": 2026, "month": 11},
+                )
+            self.assertIn(exp_empty.status_code, (400, 409))
+            self.assertEqual(len(fake_drive.uploaded), 3)
+
+            # Step 4: Upload second PDF in same month -> delta Export #2 creates second triplet (6 CSVs total in 00_CSV)
+            pdf2 = (
+                b"%PDF-1.4\n"
+                b"Rechnungsaussteller: Delta Buerobedarf GmbH\n"
+                b"Rechnungsnummer: RE-DELTA-99\n"
+                b"Datum: 2026-11-20\n"
+                b"MwSt: 19%\n"
+                b"Gesamtbetrag: 59,50 EUR\n"
+            ) + (b" " * 120)
+            res2 = self.client.post(
+                "/api/files/upload",
+                data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Invoices", "year": "2026", "month": "11"},
+                files={"file": ("112026_Delta.pdf", pdf2, "application/pdf")},
+            )
+            self.assertIn(res2.status_code, [200, 201])
+            self.assertEqual(len(fake_drive.uploaded), 3)
+
+            with patch("app.routers.pipeline.drive", fake_drive):
+                exp2 = self.client.post(
+                    "/api/exports",
+                    json={"client_id": haris_id, "year": 2026, "month": 11},
+                )
+            self.assertEqual(exp2.status_code, 200, exp2.text)
+            self.assertEqual(len(fake_drive.uploaded), 6)
+            self.assertEqual(exp2.json()["row_counts"]["buchungen"], 1)
+            self.assertNotEqual(exp2.json()["timestamp"], ts1)
+
+            # Step 5: Deleting an unexported Accounting PDF cancels its staged bookings so they are excluded from export
+            pdf3 = (
+                b"%PDF-1.4\n"
+                b"Rechnungsaussteller: Cancelled Supplier GmbH\n"
+                b"Rechnungsnummer: RE-CANCEL-1\n"
+                b"Datum: 2026-11-22\n"
+                b"MwSt: 19%\n"
+                b"Gesamtbetrag: 99,00 EUR\n"
+            ) + (b" " * 120)
+            res3 = self.client.post(
+                "/api/files/upload",
+                data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Invoices", "year": "2026", "month": "11"},
+                files={"file": ("112026_Cancel.pdf", pdf3, "application/pdf")},
+            )
+            self.assertIn(res3.status_code, [200, 201])
+            del_res3 = self.client.delete(f"/api/files/{res3.json()['id']}", headers={"x-user-role": "admin"})
+            self.assertEqual(del_res3.status_code, 204)
+            with patch("app.routers.pipeline.drive", fake_drive):
+                exp_after_del = self.client.post(
+                    "/api/exports",
+                    json={"client_id": haris_id, "year": 2026, "month": 11},
+                )
+            self.assertEqual(exp_after_del.status_code, 409)
+
+            # Verify non-Accounting Payroll upload still creates its CSV
+            pay_pdf = (
+                b"%PDF-1.4\n"
+                b"Lohnabrechnung Muster GmbH\n"
+                b"Brutto: 3500,00 EUR\n"
+            ) + (b" " * 150)
+            res_pay = self.client.post(
+                "/api/files/upload",
+                data={"client_folder": "07_002_haris", "category": "Payroll", "document_type": "Payslips", "year": "2026", "month": "3"},
+                files={"file": ("Lohn_Maerz_2026.pdf", pay_pdf, "application/pdf")},
+            )
+            self.assertIn(res_pay.status_code, [200, 201])
+            pay_csv_file = Path(__file__).resolve().parent.parent / "storage" / "payroll" / "07_002_haris" / "202603" / "csv" / "Lohn_Maerz_2026_Payroll_Payslips.csv"
+            self.assertTrue(pay_csv_file.exists())
+
+            for res in (res1, res2, res_pay):
+                if res.json().get("id"):
+                    self.client.delete(f"/api/files/{res.json()['id']}", headers={"x-user-role": "admin"})
+            pay_csv_file.unlink(missing_ok=True)
+        finally:
+            app.dependency_overrides.pop(require_staff, None)
+            shutil.rmtree(export_dir, ignore_errors=True)
+            shutil.rmtree(old_sub_dir, ignore_errors=True)
+
+        print("PASS: test_12_accounting_zero_csv_on_upload_and_three_csv_batch_export")
 
 
 if __name__ == "__main__":

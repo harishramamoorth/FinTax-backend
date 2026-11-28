@@ -34,8 +34,8 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     booking_review_confidence_threshold: Decimal = Decimal("0.80")
 
-    datev_export_enabled: bool = False
-    datev_schema_dir: str = str(_BACKEND_DIR / "data" / "datev")
+    datev_export_enabled: bool = True
+    datev_schema_dir: str = str(_BACKEND_DIR / "data" / "datev_verified")
     datev_encoding: str = "cp1252"
 
 settings = Settings()

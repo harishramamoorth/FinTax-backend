@@ -314,7 +314,7 @@ def detect_document_unrelatedness(
     ext = os.path.splitext(lower_name)[1]
 
     extracted_text = ""
-    if ext == ".pdf" and pypdf is not None:
+    if ext == ".pdf" and pypdf is not None and b"%%EOF" in file_bytes[-4096:]:
         try:
             reader = pypdf.PdfReader(io.BytesIO(file_bytes))
             for page in reader.pages[:3]:
@@ -502,18 +502,20 @@ def upload_file(
 
     if ocr_record and category.value == "Accounting" and not is_csv and month:
         from app.services.accounting.pipeline import ingest_ocr_record
+        from app.services.accounting.receipt_staging import stage_accounting_document_bookings
 
         try:
             document = ingest_ocr_record(db, row, ocr_record, current_client)
-            db.commit()
-            if (
-                background_tasks
-                and settings.anthropic_api_key is not None
-                and settings.anthropic_api_key.get_secret_value().strip()
-            ):
-                background_tasks.add_task(
-                    process_accounting_pipeline_document, str(document.id)
+            if not warning:
+                stage_accounting_document_bookings(
+                    db,
+                    row,
+                    document,
+                    file_bytes,
+                    ocr_record,
+                    current_client,
                 )
+            db.commit()
         except Exception as pipeline_error:
             db.rollback()
             failed_row = db.get(DriveFile, file_uuid)
@@ -525,9 +527,7 @@ def upload_file(
                 "The file was uploaded, but its accounting pipeline record could not be saved.",
             ) from pipeline_error
 
-    if background_tasks and category.value == "Accounting" and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp")):
-        background_tasks.add_task(auto_process_accounting_pdf, client_folder, year, month, file_bytes, filename)
-    elif background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
+    if background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
         background_tasks.add_task(auto_process_single_csv_document, client_folder, category.value, year, month, file_bytes, filename, document_type)
 
     return row
@@ -708,6 +708,18 @@ def get_file_content(
         if local_path.exists():
             return StreamingResponse(open(local_path, "rb"), media_type=row.mime_type, headers=headers)
     else:
+        if row.is_csv and row.month:
+            export_csv_path = (
+                storage_root
+                / "datev_exports"
+                / row.client_folder
+                / str(row.year)
+                / f"{row.month:02d}"
+                / "00_CSV"
+                / row.filename
+            )
+            if export_csv_path.exists():
+                return StreamingResponse(open(export_csv_path, "rb"), media_type=row.mime_type, headers=headers)
         # Check if local storage copy exists for this client and filename
         folder_check = storage_root / row.category.lower() / row.client_folder
         if folder_check.exists():
@@ -786,6 +798,21 @@ def delete_file(
         except Exception:
             pass
     row.is_deleted = True
+    from app.models import Booking, ExtractedDocument
+    linked_docs = (
+        db.query(ExtractedDocument)
+        .filter(ExtractedDocument.source_drive_file_id == row.id)
+        .all()
+    )
+    if linked_docs:
+        doc_ids = [doc.id for doc in linked_docs]
+        db.query(Booking).filter(
+            Booking.document_id.in_(doc_ids),
+            Booking.exported_at.is_(None),
+        ).update({"status": "cancelled"}, synchronize_session=False)
+        for doc in linked_docs:
+            if doc.status != "exported":
+                doc.status = "deleted"
     db.commit()
 
 

@@ -1,3 +1,4 @@
+import calendar
 import csv
 import io
 import json
@@ -102,7 +103,9 @@ def render_csv(
     expected_columns = len(schema["column_headers"])
     for row in rows:
         values = [
-            _format_value(_resolve(column["source"], row), column.get("format"))
+            str(column["literal"])
+            if "literal" in column
+            else _format_value(_resolve(column["source"], row), column.get("format"))
             for column in schema["row_fields"]
         ]
         if len(values) != expected_columns:
@@ -177,15 +180,22 @@ def _validate_booking_totals(
 def _booking_data(db: Session, booking: Booking) -> dict[str, Any]:
     document = db.get(ExtractedDocument, booking.document_id)
     drive_file = db.get(DriveFile, document.source_drive_file_id) if document else None
+    vat_rate = (
+        "19"
+        if booking.tax_code == "9"
+        else ("7" if booking.tax_code == "8" else ("0" if Decimal(booking.vat or 0) == Decimal("0.00") else "19"))
+    )
     return {
         "id": str(booking.id),
         "booking_date": booking.booking_date.date(),
         "document_date": booking.document_date.date() if booking.document_date else None,
         "document_ref": booking.document_ref or "",
-        "document_link": drive_file.drive_file_id if drive_file else "",
+        "document_link": (drive_file.drive_file_id or drive_file.filename) if drive_file else "",
         "debit_account": booking.debit_account,
         "credit_account": booking.credit_account,
+        "soll_haben": "S",
         "tax_code": booking.tax_code or "",
+        "vat_rate": vat_rate,
         "net": booking.net,
         "vat": booking.vat,
         "gross": booking.gross,
@@ -202,6 +212,8 @@ def _booking_data(db: Session, booking: Booking) -> dict[str, Any]:
 def _get_export_rows(
     db: Session, bookings: list[Booking], client_id: UUID
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    from app.services.accounting.skr03_validator import STANDARD_SACHKONTEN
+
     booking_rows = [_booking_data(db, booking) for booking in bookings]
     counterparty_ids = {booking.counterparty_id for booking in bookings if booking.counterparty_id}
     counterparties = (
@@ -216,6 +228,10 @@ def _get_export_rows(
             "vat_id": row.vat_id or "",
             "iban": row.iban or "",
             "address": row.address or {},
+            "street": str((row.address or {}).get("street", "")),
+            "postal_code": str((row.address or {}).get("postal_code", "")),
+            "city": str((row.address or {}).get("city", "")),
+            "country": str((row.address or {}).get("country", "DE")),
         }
         for row in counterparties
     ]
@@ -240,17 +256,30 @@ def _get_export_rows(
         )
         .all()
     } if account_numbers else {}
+    account_map = {
+        account.account_nr: (
+            overrides[account.account_nr].custom_name
+            if overrides.get(account.account_nr)
+            and overrides[account.account_nr].custom_name
+            else account.name_de
+        )
+        for account in accounts
+    }
+    for account_nr in sorted(account_numbers):
+        if account_nr not in account_map and account_nr in STANDARD_SACHKONTEN:
+            account_map[account_nr] = (
+                overrides[account_nr].custom_name
+                if overrides.get(account_nr) and overrides[account_nr].custom_name
+                else STANDARD_SACHKONTEN[account_nr]
+            )
     account_rows = [
         {
-            "account_nr": account.account_nr,
-            "name": (
-                overrides[account.account_nr].custom_name
-                if overrides.get(account.account_nr)
-                and overrides[account.account_nr].custom_name
-                else account.name_de
-            ),
+            "account_nr": account_nr,
+            "name": name,
+            "language": "de-DE",
+            "short_name": name[:40],
         }
-        for account in accounts
+        for account_nr, name in sorted(account_map.items())
     ]
     return booking_rows, person_rows, account_rows
 
@@ -269,8 +298,9 @@ def _batch_timestamp(db: Session, client_id: UUID) -> str:
     return timestamp.strftime("%Y%m%d_%H%M%S")
 
 
-def _upload_drive_files(drive_service: Any, folder_id: str, files: dict[str, Path]) -> None:
-    for path in files.values():
+def _upload_drive_files(drive_service: Any, folder_id: str, files: dict[str, Path]) -> dict[str, str]:
+    uploaded_ids: dict[str, str] = {}
+    for key, path in files.items():
         existing = [
             item
             for item in drive_service.list_files(folder_id)
@@ -279,13 +309,15 @@ def _upload_drive_files(drive_service: Any, folder_id: str, files: dict[str, Pat
         for item in existing:
             drive_service.trash(item["id"])
         with path.open("rb") as file_obj:
-            drive_service.upload(
+            created_id = drive_service.upload(
                 folder_id=folder_id,
                 filename=path.name,
                 fileobj=file_obj,
                 mime="text/csv",
                 size=path.stat().st_size,
             )
+            uploaded_ids[key] = str(created_id or f"local_csv_{path.name}")
+    return uploaded_ids
 
 
 def create_datev_batch(
@@ -369,14 +401,24 @@ def create_datev_batch(
         raise ValueError("Resolved export path is outside the configured output directory.")
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    fiscal_start_raw = str(client_settings.fiscal_year_start or f"{year}-01-01")
+    fiscal_year_start_compact = (
+        fiscal_start_raw.replace("-", "")
+        if "-" in fiscal_start_raw
+        else fiscal_start_raw
+    )[:8]
     metadata = {
         "format_name": "EXTF",
         "timestamp": batch.timestamp,
+        "timestamp_compact": f"{batch.timestamp.replace('_', '')}000",
         "year": year,
         "month": f"{month:02d}",
         "consultant_number": client_settings.consultant_number,
         "client_number": client_settings.datev_client_number,
         "fiscal_year_start": client_settings.fiscal_year_start,
+        "fiscal_year_start_compact": fiscal_year_start_compact,
+        "period_start": f"{year}{month:02d}01",
+        "period_end": f"{year}{month:02d}{calendar.monthrange(year, month)[1]:02d}",
         "currency": "EUR",
         "client_name": client.company_name,
     }
@@ -417,7 +459,7 @@ def create_datev_batch(
                 "00_CSV",
             ]
         )
-        _upload_drive_files(drive_service, folder_id, file_paths)
+        uploaded_ids = _upload_drive_files(drive_service, folder_id, file_paths)
     except Exception as error:
         db.rollback()
         retryable_batch = db.get(ExportBatch, batch.id)
@@ -428,6 +470,38 @@ def create_datev_batch(
             retryable_batch.status = "pending"
             db.commit()
         raise RuntimeError("DATEV files were created locally but Drive upload failed.") from error
+
+    for key, path in file_paths.items():
+        existing_csv = (
+            db.query(DriveFile)
+            .filter(
+                DriveFile.client_folder == client.client_folder,
+                DriveFile.category == "Accounting",
+                DriveFile.year == year,
+                DriveFile.month == month,
+                DriveFile.filename == path.name,
+                DriveFile.is_csv.is_(True),
+                DriveFile.is_deleted.is_(False),
+            )
+            .first()
+        )
+        if existing_csv is None:
+            db.add(
+                DriveFile(
+                    client_folder=client.client_folder,
+                    category="Accounting",
+                    year=year,
+                    month=month,
+                    is_csv=True,
+                    filename=path.name,
+                    mime_type="text/csv",
+                    size_bytes=path.stat().st_size,
+                    drive_file_id=uploaded_ids.get(key) or f"local_csv_{batch.timestamp}_{key}",
+                    drive_folder_id=str(folder_id or "local"),
+                    uploaded_by="DATEV Batch Export",
+                    document_type=f"DATEV EXTF {key}",
+                )
+            )
 
     exported_at = datetime.now()
     for booking in bookings:

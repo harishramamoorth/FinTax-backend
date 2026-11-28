@@ -1,0 +1,52 @@
+{
+  "verified": true,
+  "file_type": "Sachkontenbeschriftungen",
+  "filename_pattern": "EXTF_Sachkonten_{timestamp}_{year}.csv",
+  "delimiter": ";",
+  "encoding": "cp1252",
+  "line_terminator": "\r\n",
+  "metadata_header": [
+    "{format_name}",
+    "700",
+    "20",
+    "Kontenbeschriftungen",
+    "2",
+    "{timestamp_compact}",
+    "",
+    "AG",
+    "fintax",
+    "",
+    "{consultant_number}",
+    "{client_number}",
+    "{fiscal_year_start_compact}",
+    "4",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+  ],
+  "column_headers": [
+    "Konto",
+    "Kontenbeschriftung",
+    "Sprach-ID",
+    "Kurzbezeichnung"
+  ],
+  "row_fields": [
+    { "source": "account_nr" },
+    { "source": "name" },
+    { "source": "language" },
+    { "source": "short_name" }
+  ]
+}

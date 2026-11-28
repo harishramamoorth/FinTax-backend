@@ -437,6 +437,8 @@ def _extract_pdf_pages_and_text(file_bytes: bytes) -> tuple[str, list[dict[str, 
     lines_output = []
     text_parts = []
     try:
+        if b"%%EOF" not in file_bytes[-4096:]:
+            return "", []
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
         for p_idx, page in enumerate(reader.pages):
             page_text = page.extract_text() or ""
@@ -621,6 +623,18 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
     vat_rate = "19"
     vat_amt = "0.00"
 
+    vat_rate_m = re.search(
+        r"(?:MwSt\.?|USt\.?|VAT|Steuer|Mehrwertsteuer|Umsatzsteuer)\s*[:\s]*(\d{1,2})\s*%|\b(19|7|0)\s*%\s*(?:MwSt\.?|USt\.?|VAT|Steuer)",
+        text,
+        re.IGNORECASE,
+    )
+    if vat_rate_m:
+        detected_rate = vat_rate_m.group(1) or vat_rate_m.group(2)
+        if detected_rate in {"0", "7", "19"}:
+            vat_rate = detected_rate
+    elif re.search(r"\b(?:steuerfrei|tax\s*exempt|reverse\s*charge)\b", text, re.IGNORECASE):
+        vat_rate = "0"
+
     # Explicit gross amount labeled search (e.g. Gesamtbetrag (Brutto): 1.190,00 EUR)
     explicit_gross = re.search(r"(?:Gesamtbetrag|Endsumme|Bruttobetrag|Brutto|Total|Endbetrag|Rechnungsbetrag)\s*(?:\([^\)]*\))?\s*[:\n]?\s*(\d{1,7}(?:[.,]\d{3})*(?:[.,]\d{2}))", text, re.IGNORECASE)
     if explicit_gross:
@@ -649,7 +663,8 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
                 max_val = max(parsed_amts)
                 if gross_amt == "0.00":
                     gross_amt = f"{max_val:.2f}"
-                net_val = round(float(gross_amt) / 1.19, 2)
+                rate_factor = 1 + (int(vat_rate) / 100.0)
+                net_val = round(float(gross_amt) / rate_factor, 2)
                 net_amt = f"{net_val:.2f}"
                 vat_amt = f"{(float(gross_amt) - net_val):.2f}"
         except Exception:
