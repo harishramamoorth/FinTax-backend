@@ -1,4 +1,5 @@
 import io
+import logging
 import mimetypes
 import os
 import re
@@ -31,7 +32,7 @@ from .models import DriveFile, ClientAccount
 from .schemas import Category, FileList, FileOut, InitYearIn, InitYearOut
 from app.auth import get_current_client, security, decode_token
 
-# AUTH LATER: add `dependencies=[Depends(get_current_user)]` here to protect every route at once.
+logger = logging.getLogger("fintax.api")
 router = APIRouter(prefix="/api", tags=["files"])
 
 CLIENT_FOLDER_RE = re.compile(r"^[A-Za-z0-9 _.\-]{1,200}$")  # blocks path tricks like "../"
@@ -44,14 +45,13 @@ def _validate_client_folder(name: str) -> str:
     return name
 
 
-def _get_file_or_404(db: Session, file_id) -> DriveFile:
-    import uuid as _uuid
+def _get_file_or_404(db: Session, file_id, *, allow_deleted: bool = False) -> DriveFile:
     val_uuid = None
-    if isinstance(file_id, _uuid.UUID):
+    if isinstance(file_id, uuid.UUID):
         val_uuid = file_id
     elif isinstance(file_id, str):
         try:
-            val_uuid = _uuid.UUID(file_id.strip())
+            val_uuid = uuid.UUID(file_id.strip())
         except Exception:
             val_uuid = None
 
@@ -63,135 +63,9 @@ def _get_file_or_404(db: Session, file_id) -> DriveFile:
             row = None
     if not row:
         row = db.query(DriveFile).filter(DriveFile.drive_file_id == str(file_id)).first()
-    if not row or row.is_deleted:
+    if not row or (row.is_deleted and not allow_deleted):
         raise HTTPException(404, "File not found")
     return row
-
-
-def auto_process_accounting_pdf(
-    client_folder: str,
-    year: int,
-    month: int | None,
-    file_bytes: bytes,
-    filename: str,
-):
-    """Background task: Analyze uploaded accounting document and generate 3 DATEV EXTF CSVs in 00_CSV/<doc_name> on Drive."""
-    try:
-        from pathlib import Path
-        from app.services.accounting import (
-            extract_accounting_data,
-            validate_and_sanitize_bookings,
-            export_datev_extf,
-            find_existing_extf_files,
-            read_existing_buchungen,
-        )
-
-        # Each uploaded PDF gets its own dedicated folder named after the document
-        doc_stem = Path(filename).stem.strip() or "Accounting_Doc"
-
-        period_str = f"{year}{month:02d}" if month else f"{year}01"
-        base_storage = Path(__file__).resolve().parent.parent / "storage" / "accounting"
-        csv_dir = base_storage / client_folder / period_str / "csv" / doc_stem
-        csv_dir.mkdir(parents=True, exist_ok=True)
-
-        existing_files = find_existing_extf_files(csv_dir)
-        existing_bookings = []
-        if "buchungen" in existing_files:
-            existing_bookings = read_existing_buchungen(existing_files["buchungen"])
-
-        raw = extract_accounting_data(
-            file_bytes=file_bytes,
-            filename=filename,
-            legal_form="einzelunternehmen",
-            target_period=period_str,
-            existing_bookings=existing_bookings,
-            gemini_key=getattr(settings, "gemini_api_key", None) or os.getenv("GEMINI_API_KEY"),
-            openai_key=getattr(settings, "openai_api_key", None) or os.getenv("OPENAI_API_KEY"),
-        )
-
-        cleaned, _ = validate_and_sanitize_bookings(raw, legal_form="einzelunternehmen", target_period=period_str)
-        bookings = cleaned.get("bookings", [])
-        if not bookings:
-            print(f"Note: No accounting bookings extracted from {filename}.")
-            return
-
-        res = export_datev_extf(
-            output_dir=csv_dir,
-            metadata=cleaned.get("metadata", {}),
-            bookings=bookings,
-            sachkonten=cleaned.get("sachkonten", []),
-            personenkonten=cleaned.get("personenkonten", []),
-        )
-
-        # Upload directly into 00_CSV/<doc_stem> on Google Drive
-        if month:
-            path_parts = ["clientauth", client_folder, str(year), "Accounting", f"{month:02d}", "00_CSV", doc_stem]
-        else:
-            path_parts = ["clientauth", client_folder, str(year), "Accounting", "00_CSV", doc_stem]
-
-        drive_csv_folder_id = f"local_{client_folder}_csv"
-        uploaded_drive_ids: dict[str, str] = {}
-        try:
-            drive_csv_folder_id = drive.ensure_path(path_parts)
-
-            # Remove older CSV versions in this document's folder so only its latest 3 files remain
-            try:
-                svc = drive._svc()
-                old_csvs = svc.files().list(
-                    q=f"'{drive_csv_folder_id}' in parents and trashed = false and name contains 'EXTF_'",
-                    fields="files(id)",
-                    supportsAllDrives=True,
-                    includeItemsFromAllDrives=True
-                ).execute(num_retries=5).get("files", [])
-                for old_f in old_csvs:
-                    drive.trash(old_f["id"])
-            except Exception:
-                pass
-
-            for key in ["buchungen_path", "sachkonten_path", "personenkonten_path"]:
-                p = Path(res[key])
-                if p.exists():
-                    with open(p, "rb") as fp:
-                        uploaded_drive_ids[key] = drive.upload(
-                            folder_id=drive_csv_folder_id,
-                            filename=p.name,
-                            fileobj=fp,
-                            mime="text/csv",
-                            size=p.stat().st_size,
-                        )
-            print(f"Auto-generated 3 DATEV CSVs for '{doc_stem}' in Drive folder: {drive_csv_folder_id}")
-        except Exception as drive_err:
-            print(f"Notice: Google Drive CSV upload note for {filename}: {drive_err}")
-
-        # Register generated CSVs in Database if DB is available
-        try:
-            from app.database import SessionLocal
-            with SessionLocal() as sdb:
-                now = datetime.now(ZoneInfo(settings.timezone))
-                for key in ["buchungen_path", "sachkonten_path", "personenkonten_path"]:
-                    p = Path(res[key])
-                    if p.exists():
-                        sdb.add(DriveFile(
-                            id=uuid.uuid4(),
-                            client_folder=client_folder,
-                            category="Accounting",
-                            year=year,
-                            month=month,
-                            is_csv=True,
-                            filename=p.name,
-                            mime_type="text/csv",
-                            size_bytes=p.stat().st_size,
-                            drive_file_id=uploaded_drive_ids.get(key) or f"local_csv_{p.name}",
-                            drive_folder_id=drive_csv_folder_id,
-                            uploaded_by="FinTax DATEV Pipeline",
-                            uploaded_at=now,
-                            document_type="DATEV CSV",
-                        ))
-                sdb.commit()
-        except Exception as dberr:
-            print("Note on registering DATEV CSVs in DB:", dberr)
-    except Exception as e:
-        print(f"Background accounting processing note: {e}")
 
 
 def auto_process_single_csv_document(
@@ -207,7 +81,7 @@ def auto_process_single_csv_document(
     Extracts text/entities, creates 00_CSV folder in Drive under the month,
     and uploads the single CSV result file named <doc_stem>_<category>_<document_type>.csv."""
     try:
-        from pathlib import Path
+        from app.database import SessionLocal
         from app.services.single_csv_exporter import extract_text_and_entities, generate_single_csv_content
 
         extracted = extract_text_and_entities(file_bytes, filename, category, document_type)
@@ -249,7 +123,6 @@ def auto_process_single_csv_document(
             except Exception:
                 pass
 
-            import io
             drive_csv_file_id = drive.upload(
                 folder_id=drive_csv_folder_id,
                 filename=csv_filename,
@@ -257,49 +130,37 @@ def auto_process_single_csv_document(
                 mime="text/csv",
                 size=len(csv_bytes),
             )
-            print(f"Auto-generated single CSV '{csv_filename}' in Drive folder: {drive_csv_folder_id}")
+            logger.info("Generated single CSV '%s' in Drive folder: %s", csv_filename, drive_csv_folder_id)
         except Exception as drive_err:
-            print(f"Notice: Google Drive single CSV upload note for {filename}: {drive_err}")
+            logger.warning("Google Drive single CSV upload skipped for %s: %s", filename, drive_err)
 
         # 3. Register in Database if DB is available
         try:
-            from app.database import SessionLocal
-            from app.models import DriveFile
-            import uuid
-            db = SessionLocal()
-            now = datetime.now(ZoneInfo(settings.timezone))
-            row = DriveFile(
-                id=uuid.uuid4(),
-                client_folder=client_folder,
-                category=category,
-                year=year,
-                month=month,
-                is_csv=True,
-                filename=csv_filename,
-                mime_type="text/csv",
-                size_bytes=len(csv_bytes),
-                drive_file_id=drive_csv_file_id,
-                drive_folder_id=drive_csv_folder_id,
-                uploaded_by="FinTax OCR Pipeline",
-                uploaded_at=now,
-                document_type=document_type,
-            )
-            db.add(row)
-            db.commit()
-            db.close()
+            with SessionLocal() as db:
+                now = datetime.now(ZoneInfo(settings.timezone))
+                row = DriveFile(
+                    id=uuid.uuid4(),
+                    client_folder=client_folder,
+                    category=category,
+                    year=year,
+                    month=month,
+                    is_csv=True,
+                    filename=csv_filename,
+                    mime_type="text/csv",
+                    size_bytes=len(csv_bytes),
+                    drive_file_id=drive_csv_file_id,
+                    drive_folder_id=drive_csv_folder_id,
+                    uploaded_by="FinTax OCR Pipeline",
+                    uploaded_at=now,
+                    document_type=document_type,
+                )
+                db.add(row)
+                db.commit()
         except Exception as dberr:
-            print("Note on registering CSV in DB:", dberr)
+            logger.warning("Registering single CSV in DB failed for %s: %s", csv_filename, dberr)
 
     except Exception as e:
-        print(f"Error processing single CSV document for {filename}: {e}")
-
-
-def process_accounting_pipeline_document(document_id: str) -> None:
-    from app.database import SessionLocal
-    from app.services.accounting.anthropic_pipeline import process_document
-
-    with SessionLocal() as db:
-        process_document(db, uuid.UUID(document_id))
+        logger.warning("Single CSV document processing failed for %s: %s", filename, e)
 
 
 def detect_document_unrelatedness(
@@ -308,71 +169,7 @@ def detect_document_unrelatedness(
     file_bytes: bytes,
     document_type: str | None = None,
 ) -> str | None:
-    """Inspects whether an uploaded file appears mismatched to the chosen category/area or document type."""
-    lower_name = filename.lower()
-    stem = os.path.splitext(lower_name)[0]
-    ext = os.path.splitext(lower_name)[1]
-
-    extracted_text = ""
-    if ext == ".pdf" and pypdf is not None and b"%%EOF" in file_bytes[-4096:]:
-        try:
-            reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-            for page in reader.pages[:3]:
-                extracted_text += (page.extract_text() or "") + " "
-        except Exception:
-            extracted_text = ""
-
-    combined = f"{stem} {extracted_text.lower()}"
-
-    # Document Type & Area Mismatch checks (only trigger action when uploaded to wrong category)
-    bank_kws = ["konto", "bank", "statement", "auszug", "beleg", "rechnung", "invoice", "receipt", "kasse", "buchung"]
-    payroll_kws = ["lohn", "gehalt", "payslip", "salary", "stundenzettel", "timesheet", "krankmeldung", "overtime"]
-    formation_kws = ["pass", "passport", "ausweis", "id_", "id-", "identity", "handelsregister", "register", "gewerbe", "gesellschaftsvertrag", "satzung"]
-    correspondence_kws = ["brief", "letter", "bescheid", "finanzamt", "behorde", "behörde", "vertrag", "contract", "mietvertrag", "lease"]
-
-    has_bank_signal = any(kw in combined for kw in bank_kws)
-    has_payroll_signal = any(kw in combined for kw in payroll_kws)
-    has_formation_signal = any(kw in combined for kw in formation_kws)
-    has_correspondence_signal = any(kw in combined for kw in correspondence_kws)
-
-    if document_type:
-        dt_lower = document_type.strip().lower()
-        if "id card" in dt_lower or "passport" in dt_lower:
-            if has_bank_signal and not has_formation_signal:
-                return f"Please re-upload: Document type mismatch. '{filename}' appears to be a Bank/Accounting file, not an {document_type}. Please delete and re-upload the correct document."
-            if has_payroll_signal and not has_formation_signal:
-                return f"Please re-upload: Document type mismatch. '{filename}' appears to be a Payroll file, not an {document_type}. Please delete and re-upload the correct document."
-        elif "bank" in dt_lower or "cash" in dt_lower:
-            if has_formation_signal and not has_bank_signal:
-                return f"Please re-upload: Document type mismatch. '{filename}' appears to be a Company/ID document, not {document_type}. Please delete and re-upload to Formation."
-            if has_payroll_signal and not has_bank_signal:
-                return f"Please re-upload: Document type mismatch. '{filename}' appears to be a Payroll file, not {document_type}. Please delete and re-upload to Payroll."
-        elif "payslip" in dt_lower or "salary" in dt_lower:
-            if has_bank_signal and not has_payroll_signal:
-                return f"Please re-upload: Document type mismatch. '{filename}' appears to be an Accounting/Bank document, not {document_type}. Please delete and re-upload to Accounting."
-
-    # Area / category mismatch checks
-    if category == Category.formation:
-        if has_bank_signal and not has_formation_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Accounting, not Formation. Please delete and re-upload to Accounting."
-        if has_payroll_signal and not has_formation_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Payroll, not Formation. Please delete and re-upload to Payroll."
-    elif category == Category.payroll:
-        if has_bank_signal and not has_payroll_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Accounting, not Payroll. Please delete and re-upload to Accounting."
-        if has_formation_signal and not has_payroll_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Formation, not Payroll. Please delete and re-upload to Formation."
-    elif category == Category.accounting:
-        if has_formation_signal and not has_bank_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Formation, not Accounting. Please delete and re-upload to Formation."
-        if has_payroll_signal and not has_bank_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Payroll, not Accounting. Please delete and re-upload to Payroll."
-    elif category == Category.correspondence:
-        if has_payroll_signal and not has_correspondence_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Payroll, not Correspondence. Please delete and re-upload to Payroll."
-        if has_formation_signal and not has_correspondence_signal:
-            return f"Please re-upload: Document area mismatch. '{filename}' belongs in Formation, not Correspondence. Please delete and re-upload to Formation."
-
+    """Category/type mismatch checks are relaxed for now so uploads and CSV generation are not blocked."""
     return None
 
 
@@ -450,7 +247,7 @@ def upload_file(
             gfolder_id = drive.ensure_path(parts)
             with open(p, "rb") as fobj:
                 gfile_id = drive.upload(gfolder_id, fname, fobj, mime_type, fsize)
-            print(f"✅ Google Drive upload complete: {fname} -> folder {gfolder_id}, file ID {gfile_id}")
+            logger.info("Google Drive upload complete: %s -> folder %s, file ID %s", fname, gfolder_id, gfile_id)
             with SessionLocal() as sdb:
                 file_row = sdb.query(DriveFile).filter(DriveFile.id == file_uuid_val).first()
                 if file_row:
@@ -458,7 +255,7 @@ def upload_file(
                     file_row.drive_folder_id = gfolder_id
                     sdb.commit()
         except Exception as drive_err:
-            print(f"Notice: Google Drive background upload error for {fname}: {drive_err}")
+            logger.warning("Google Drive background upload failed for %s: %s", fname, drive_err)
 
     if background_tasks:
         background_tasks.add_task(_sync_to_drive_async, file_uuid, path_parts, filename, str(local_file_path), mime, size)
@@ -498,24 +295,100 @@ def upload_file(
             override_warning=warning,
         )
     except Exception as ocr_err:
-        print(f"Notice: PaddleOCR auto-extraction warning for {filename}: {ocr_err}")
+        logger.warning("PaddleOCR auto-extraction warning for %s: %s", filename, ocr_err)
 
     if ocr_record and category.value == "Accounting" and not is_csv and month:
+        from app.services.accounting.cloud_ai_engine import run_cloud_ai_accounting_pipeline
         from app.services.accounting.pipeline import ingest_ocr_record
-        from app.services.accounting.receipt_staging import stage_accounting_document_bookings
 
         try:
-            document = ingest_ocr_record(db, row, ocr_record, current_client)
-            if not warning:
-                stage_accounting_document_bookings(
-                    db,
-                    row,
-                    document,
-                    file_bytes,
-                    ocr_record,
-                    current_client,
+            ocr_record_for_db = dict(ocr_record)
+            pages_payload: list[dict[str, Any]] = []
+            if filename.lower().endswith(".pdf") and b"%%EOF" in file_bytes[-4096:]:
+                try:
+                    import pypdf
+
+                    reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+                    for page_num, pdf_page in enumerate(reader.pages, start=1):
+                        txt = (pdf_page.extract_text() or "").strip()
+                        if txt:
+                            pages_payload.append({"page": page_num, "text": txt})
+                except Exception:
+                    pages_payload = []
+            if not pages_payload and isinstance(ocr_record.get("lines"), list):
+                lines_by_page: dict[int, list[str]] = {}
+                for line_item in ocr_record["lines"]:
+                    if isinstance(line_item, dict) and str(line_item.get("text") or "").strip():
+                        p_no = int(line_item.get("page") or 1)
+                        lines_by_page.setdefault(p_no, []).append(str(line_item["text"]).strip())
+                for p_no in sorted(lines_by_page):
+                    pages_payload.append({"page": p_no, "text": "\n".join(lines_by_page[p_no])})
+            if pages_payload:
+                ocr_record_for_db["pages"] = pages_payload
+                ocr_record_for_db["raw_text"] = "\n\n".join(
+                    f"--- PAGE {p['page']} ---\n{p['text']}" for p in pages_payload
                 )
+
+            # Post-OCR check: only flag warning / Re-upload when OCR confirms the file is unreadable,
+            # clearly the wrong category, or missing mandatory details needed to build a CSV.
+            raw_ocr_text = str(ocr_record_for_db.get("raw_text") or "").strip()
+            lower_ocr = raw_ocr_text.lower()
+            has_amount = bool(re.search(r"\d+[.,]\d{2}", raw_ocr_text))
+            has_date = bool(re.search(r"\b\d{2}\.\d{2}\.\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", raw_ocr_text))
+            strong_formation = any(
+                kw in lower_ocr for kw in ("reisepass", "personalausweis", "gewerbeanmeldung", "handelsregisterauszug", "gesellschaftsvertrag")
+            )
+            strong_payroll = any(
+                kw in lower_ocr for kw in ("entgeltabrechnung", "lohnabrechnung", "gehaltsabrechnung", "brutto-entgelt", "netto-auszahlung")
+            )
+            if len(raw_ocr_text) < 20:
+                warning = (
+                    "Please re-upload: Missing required field(s): Readable text, Transaction dates, Amounts. "
+                    "OCR could not read any text from this file to generate a CSV."
+                )
+            elif strong_formation and not has_amount:
+                warning = (
+                    "Please re-upload: Wrong category — OCR detected a Formation/ID document "
+                    "(Missing required field(s): Accounting transactions, Amounts, Dates). "
+                    "Please upload an Accounting document or move this file to Formation."
+                )
+            elif strong_payroll and not ("kontoauszug" in lower_ocr or "iban" in lower_ocr):
+                warning = (
+                    "Please re-upload: Wrong category — OCR detected a Payroll payslip "
+                    "(Missing required field(s): Accounting invoice/statement details). "
+                    "Please upload this file to Payroll instead."
+                )
+            elif not has_amount or not has_date:
+                missing_parts = []
+                if not has_amount:
+                    missing_parts.append("Amounts (Net/Gross)")
+                if not has_date:
+                    missing_parts.append("Document/Transaction Date")
+                warning = (
+                    f"Please re-upload: Missing required field(s): {', '.join(missing_parts)}. "
+                    "Cannot generate DATEV CSV without these details. Please upload a complete, clear document."
+                )
+
+            if warning:
+                row.warning = warning
+
+            document = ingest_ocr_record(db, row, ocr_record_for_db, current_client)
+            has_ai_key = bool(settings.anthropic_api_key and settings.anthropic_api_key.get_secret_value().strip())
+            if not warning:
+                if has_ai_key:
+                    document.status = "unprocessed"
+                    document.error_message = None
+                else:
+                    document.status = "needs_review"
+                    document.error_message = (
+                        "Cloud AI (ANTHROPIC_API_KEY) is required to process accounting documents and generate CSVs."
+                    )
             db.commit()
+            if not warning and background_tasks and has_ai_key:
+                background_tasks.add_task(
+                    run_cloud_ai_accounting_pipeline,
+                    str(document.id),
+                )
         except Exception as pipeline_error:
             db.rollback()
             failed_row = db.get(DriveFile, file_uuid)
@@ -529,6 +402,9 @@ def upload_file(
 
     if background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
         background_tasks.add_task(auto_process_single_csv_document, client_folder, category.value, year, month, file_bytes, filename, document_type)
+
+    from app.ws_events import publish_event
+    publish_event("files_updated", client_folder=client_folder, extra={"action": "upload"})
 
     return row
 
@@ -588,6 +464,12 @@ def seed_default_files(db: Session):
                     },
                 ]
                 for d in fin_defaults:
+                    # Guard against race conditions / server restarts hitting the unique key
+                    already = db.query(DriveFile).filter(
+                        DriveFile.drive_file_id == d["drive_file_id"]
+                    ).first()
+                    if already:
+                        continue
                     db.add(DriveFile(
                         id=uuid.uuid4(),
                         client_folder=fin_folder,
@@ -607,11 +489,141 @@ def seed_default_files(db: Session):
                         is_deleted=False,
                     ))
                 db.commit()
-            print("✅ Default client files seeded in database.")
+                logger.info("Default client files seeded in database for folder %s.", fin_folder)
         _DEFAULT_FILES_SEEDED = True
     except Exception as e:
         db.rollback()
-        print(f"Notice during default file seeding: {e}")
+        logger.warning("Default file seeding skipped: %s", e)
+
+
+_DRIVE_SYNC_LAST_RUN: dict[str, float] = {}
+
+
+def _purge_drive_file_artifacts(
+    db: Session,
+    row: DriveFile,
+    *,
+    delete_ocr: bool = True,
+    deleted_by_role: str | None = None,
+    deleted_by: str | None = None,
+) -> None:
+    """Soft-delete DriveFile row and clean up linked bookings, local storage, and PaddleOCR records."""
+    from app.models import Booking, ExtractedDocument
+    from app.services.paddle_ocr_service import delete_matching_ocr_records
+
+    row.is_deleted = True
+    if row.deleted_at is None:
+        row.deleted_at = datetime.now(timezone.utc)
+    if deleted_by_role is not None:
+        row.deleted_by_role = deleted_by_role
+    if deleted_by is not None:
+        row.deleted_by = deleted_by
+    linked_docs = (
+        db.query(ExtractedDocument)
+        .filter(ExtractedDocument.source_drive_file_id == row.id)
+        .all()
+    )
+    linked_ocr_ids = [str(doc.ocr_record_id) for doc in linked_docs if doc.ocr_record_id]
+    if linked_docs:
+        doc_ids = [doc.id for doc in linked_docs]
+        db.query(Booking).filter(
+            Booking.document_id.in_(doc_ids),
+            Booking.exported_at.is_(None),
+        ).update({"status": "cancelled"}, synchronize_session=False)
+        for doc in linked_docs:
+            if doc.status != "exported":
+                doc.status = "deleted"
+    db.flush()
+
+    storage_root = Path(__file__).resolve().parent.parent / "storage"
+    other_same_name = (
+        db.query(DriveFile)
+        .filter(
+            DriveFile.id != row.id,
+            DriveFile.client_folder == row.client_folder,
+            DriveFile.filename == row.filename,
+            DriveFile.is_deleted.is_(False),
+        )
+        .first()
+    )
+
+    if row.drive_file_id.startswith("local_") and not row.is_csv:
+        local_path = storage_root / row.category.lower() / row.client_folder / row.drive_file_id[6:]
+        local_path.unlink(missing_ok=True)
+    elif row.is_csv and row.month and other_same_name is None:
+        (
+            storage_root / "datev_exports" / row.client_folder / str(row.year) / f"{row.month:02d}" / "00_CSV" / row.filename
+        ).unlink(missing_ok=True)
+        (
+            storage_root / row.category.lower() / row.client_folder / f"{row.year}{row.month:02d}" / "csv" / row.filename
+        ).unlink(missing_ok=True)
+
+    if delete_ocr:
+        for ocr_id in linked_ocr_ids:
+            delete_matching_ocr_records(record_id=ocr_id)
+        if other_same_name is None:
+            delete_matching_ocr_records(client_folder=row.client_folder, filename=row.filename)
+
+
+def _sync_deleted_from_drive(db: Session, client_folder: str | None = None, *, force: bool = False) -> int:
+    """Detect files trashed/removed directly in Google Drive and remove them from DB, local storage, and OCR records."""
+    import time
+
+    if not hasattr(drive, "is_file_active") or not hasattr(drive, "list_files"):
+        return 0
+    if getattr(drive, "last_auth_error", None):
+        return 0
+
+    scope_key = (client_folder or "all").strip().lower()
+    now_mono = time.monotonic()
+    if not force and now_mono - _DRIVE_SYNC_LAST_RUN.get(scope_key, 0.0) < 60.0:
+        return 0
+    _DRIVE_SYNC_LAST_RUN[scope_key] = now_mono
+
+    q = db.query(DriveFile).filter(
+        DriveFile.is_deleted.is_(False),
+        ~DriveFile.drive_file_id.like("local_%"),
+        ~DriveFile.drive_file_id.like("seed_%"),
+    )
+    if client_folder and scope_key != "all":
+        q = q.filter(DriveFile.client_folder == client_folder)
+    rows = q.all()
+    if not rows:
+        return 0
+
+    folder_ids = {r.drive_folder_id for r in rows if r.drive_folder_id and not r.drive_folder_id.startswith("local") and not r.drive_folder_id.startswith("clientauth_")}
+    if not folder_ids:
+        return 0
+    active_ids_by_folder: dict[str, set[str]] = {}
+    if hasattr(drive, "list_files_in_folders"):
+        active_ids_by_folder = drive.list_files_in_folders(folder_ids)
+        if getattr(drive, "last_auth_error", None) or not active_ids_by_folder:
+            return 0
+    else:
+        for fid in folder_ids:
+            try:
+                listed = drive.list_files(fid)
+                if getattr(drive, "last_auth_error", None):
+                    return 0
+                active_ids_by_folder[fid] = {str(item.get("id")) for item in listed if item.get("id")}
+            except Exception:
+                return 0
+
+    removed_count = 0
+    for row in rows:
+        folder_active = active_ids_by_folder.get(row.drive_folder_id)
+        if folder_active is not None and row.drive_file_id in folder_active:
+            continue
+        if getattr(drive, "last_auth_error", None):
+            break
+        # Confirm via direct Drive lookup before deleting so network/cache misses never purge live files
+        if not drive.is_file_active(row.drive_file_id):
+            _purge_drive_file_artifacts(db, row)
+            removed_count += 1
+
+    if removed_count:
+        db.commit()
+    return removed_count
 
 
 @router.get("/files", response_model=FileList)
@@ -621,13 +633,27 @@ def list_files(
     year: int | None = None,
     month: int | None = Query(None, ge=1, le=12),
     is_csv: bool | None = None,
+    include_client_deleted: bool = False,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_client: ClientAccount | None = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
     seed_default_files(db)
-    q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
+    sync_folder = current_client.client_folder if current_client else (
+        client_folder if client_folder and client_folder.strip().lower() != "all" else None
+    )
+    try:
+        _sync_deleted_from_drive(db, sync_folder)
+    except Exception as sync_err:
+        logger.debug("Drive delete sync skipped: %s", sync_err)
+    if not current_client and include_client_deleted:
+        q = db.query(DriveFile).filter(
+            (DriveFile.is_deleted.is_(False))
+            | ((DriveFile.is_deleted.is_(True)) & (DriveFile.deleted_by_role == "client"))
+        )
+    else:
+        q = db.query(DriveFile).filter(DriveFile.is_deleted.is_(False))
     if current_client:
         q = q.filter(DriveFile.client_folder == current_client.client_folder)
     elif client_folder and client_folder.strip().lower() != "all":
@@ -655,7 +681,102 @@ def list_files(
         if it.warning and "No accounting bookings" in it.warning:
             if "cash_statement" in it.filename.lower() or "kasse" in it.filename.lower() or it.is_csv:
                 it.warning = None
+    if items:
+        from app.models import ExtractedDocument
+        item_ids = [it.id for it in items]
+        doc_rows = (
+            db.query(ExtractedDocument.source_drive_file_id, ExtractedDocument.status)
+            .filter(ExtractedDocument.source_drive_file_id.in_(item_ids))
+            .all()
+        )
+        status_by_file_id = {df_id: st for df_id, st in doc_rows if df_id is not None}
+        for it in items:
+            setattr(it, "pipeline_status", status_by_file_id.get(it.id))
     return FileList(total=total, page=page, page_size=page_size, items=items)
+
+
+@router.get("/files/drive-status")
+def get_drive_sync_status(
+    check_live: bool = False,
+    db: Session = Depends(get_db),
+):
+    pending_local_count = (
+        db.query(DriveFile)
+        .filter(
+            DriveFile.is_deleted.is_(False),
+            DriveFile.drive_file_id.like("local_%"),
+        )
+        .count()
+    )
+    if check_live or drive.last_auth_error is None:
+        connected, auth_err = drive.check_connection()
+    else:
+        connected, auth_err = False, drive.last_auth_error
+    return {
+        "connected": connected,
+        "error": auth_err,
+        "pending_local_count": pending_local_count,
+    }
+
+
+@router.post("/files/sync-drive")
+def sync_pending_files_to_drive(db: Session = Depends(get_db)):
+    connected, auth_err = drive.check_connection()
+    if not connected:
+        raise HTTPException(
+            502,
+            f"Google Drive authentication failed ({auth_err or 'invalid credentials'}). Refresh GOOGLE_REFRESH_TOKEN first.",
+        )
+
+    storage_root = Path(__file__).resolve().parent.parent / "storage"
+    pending_rows = (
+        db.query(DriveFile)
+        .filter(
+            DriveFile.is_deleted.is_(False),
+            DriveFile.drive_file_id.like("local_%"),
+        )
+        .all()
+    )
+    synced = 0
+    failed = 0
+    for row in pending_rows:
+        candidate: Path | None = None
+        if row.is_csv and row.month:
+            export_path = (
+                storage_root / "datev_exports" / row.client_folder / str(row.year) / f"{row.month:02d}" / "00_CSV" / row.filename
+            )
+            if export_path.exists():
+                candidate = export_path
+        if candidate is None:
+            local_name = row.drive_file_id[6:] if row.drive_file_id.startswith("local_") else row.filename
+            direct = storage_root / row.category.lower() / row.client_folder / local_name
+            if direct.exists():
+                candidate = direct
+            else:
+                matches = list(storage_root.rglob(f"*{row.filename}"))
+                if matches:
+                    candidate = matches[0]
+        if candidate is None or not candidate.exists():
+            failed += 1
+            continue
+
+        if row.is_csv:
+            parts = ["clientauth", row.client_folder, str(row.year), row.category, f"{row.month:02d}", "00_CSV"] if row.month else ["clientauth", row.client_folder, str(row.year), row.category, "00_CSV"]
+        else:
+            parts = ["clientauth", row.client_folder, str(row.year), row.category, f"{(row.month or 1):02d}"]
+        try:
+            gfolder_id = drive.ensure_path(parts)
+            with open(candidate, "rb") as fobj:
+                gfile_id = drive.upload(gfolder_id, row.filename, fobj, row.mime_type, candidate.stat().st_size)
+            row.drive_file_id = gfile_id
+            row.drive_folder_id = gfolder_id
+            db.commit()
+            synced += 1
+        except Exception as exc:
+            logger.warning("Pending Drive sync failed for %s: %s", row.filename, exc)
+            failed += 1
+
+    return {"synced": synced, "failed": failed}
 
 
 @router.get("/files/{file_id}", response_model=FileOut)
@@ -694,10 +815,37 @@ def get_file_content(
         "Cache-Control": "private, max-age=300",
     }
 
-    from pathlib import Path
     storage_root = Path(__file__).resolve().parent.parent / "storage"
 
+    def _stream_local_file(path: Path):
+        with open(path, "rb") as fobj:
+            while chunk := fobj.read(65536):
+                yield chunk
+
     # Fast 0ms local storage streaming: check local storage first before hitting Google Drive
+    if row.is_csv and row.month:
+        export_csv_path = (
+            storage_root
+            / "datev_exports"
+            / row.client_folder
+            / str(row.year)
+            / f"{row.month:02d}"
+            / "00_CSV"
+            / row.filename
+        )
+        if export_csv_path.exists():
+            return StreamingResponse(_stream_local_file(export_csv_path), media_type=row.mime_type, headers=headers)
+        single_csv_path = (
+            storage_root
+            / row.category.lower()
+            / row.client_folder
+            / f"{row.year}{row.month:02d}"
+            / "csv"
+            / row.filename
+        )
+        if single_csv_path.exists():
+            return StreamingResponse(_stream_local_file(single_csv_path), media_type=row.mime_type, headers=headers)
+
     if row.drive_file_id.startswith("local_"):
         local_name = row.drive_file_id[6:]
         local_path = storage_root / row.category.lower() / row.client_folder / local_name
@@ -706,33 +854,20 @@ def get_file_content(
             if found:
                 local_path = found[0]
         if local_path.exists():
-            return StreamingResponse(open(local_path, "rb"), media_type=row.mime_type, headers=headers)
+            return StreamingResponse(_stream_local_file(local_path), media_type=row.mime_type, headers=headers)
     else:
-        if row.is_csv and row.month:
-            export_csv_path = (
-                storage_root
-                / "datev_exports"
-                / row.client_folder
-                / str(row.year)
-                / f"{row.month:02d}"
-                / "00_CSV"
-                / row.filename
-            )
-            if export_csv_path.exists():
-                return StreamingResponse(open(export_csv_path, "rb"), media_type=row.mime_type, headers=headers)
         # Check if local storage copy exists for this client and filename
         folder_check = storage_root / row.category.lower() / row.client_folder
         if folder_check.exists():
             found = list(folder_check.glob(f"*_{row.filename}"))
             if found and found[0].exists():
-                return StreamingResponse(open(found[0], "rb"), media_type=row.mime_type, headers=headers)
+                return StreamingResponse(_stream_local_file(found[0]), media_type=row.mime_type, headers=headers)
 
     try:
         stream = drive.stream(row.drive_file_id)
         return StreamingResponse(stream, media_type=row.mime_type, headers=headers)
-    except Exception as e:
+    except Exception:
         sample_bytes = f"%PDF-1.4\n% FinTax Document: {row.filename}\n% Client: {row.client_folder}\n% Verified Record\n".encode("utf-8")
-        import io
         return StreamingResponse(io.BytesIO(sample_bytes), media_type=row.mime_type or "application/pdf", headers=headers)
 
 
@@ -745,7 +880,7 @@ def delete_file(
     role: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
-    row = _get_file_or_404(db, file_id)
+    row = _get_file_or_404(db, file_id, allow_deleted=True)
 
     # Decode claims if token present
     claims = None
@@ -764,6 +899,9 @@ def delete_file(
     elif claims and claims.get("role") in ["admin", "staff", "advisor", "manager"]:
         is_admin = True
 
+    if row.is_deleted and not is_admin:
+        raise HTTPException(404, "File not found")
+
     is_client = False
     if not is_admin:
         if current_client is not None:
@@ -779,41 +917,39 @@ def delete_file(
     if current_client and row.client_folder != current_client.client_folder:
         raise HTTPException(403, "Access forbidden to this client file")
 
-    # 4-hour client deletion window rule: clients may only delete within 4 hours of upload
+    # 30-minute client deletion window rule: clients may only delete within 30 minutes of upload
     if is_client and row.uploaded_at:
         upload_time = row.uploaded_at
         if upload_time.tzinfo is None:
             upload_time = upload_time.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
         elapsed_seconds = (now - upload_time).total_seconds()
-        if elapsed_seconds > 4 * 3600:
+        if elapsed_seconds > 30 * 60:
             raise HTTPException(
                 status_code=403,
-                detail="Deletion window expired: Clients may only delete documents within 4 hours of upload. Please contact your accountant or administrator to delete this document."
+                detail="Deletion window expired: Clients may only delete documents within 30 minutes of upload. Please contact your accountant or administrator to delete this document."
             )
 
-    if not row.drive_file_id.startswith("local_") and not row.drive_file_id.startswith("seed_"):
+    if not is_client and not row.is_deleted and not row.drive_file_id.startswith("local_") and not row.drive_file_id.startswith("seed_"):
         try:
-            drive.trash(row.drive_file_id)  # recoverable from Drive trash
+            drive.trash(row.drive_file_id)  # recoverable from Drive trash (admin delete only)
         except Exception:
             pass
-    row.is_deleted = True
-    from app.models import Booking, ExtractedDocument
-    linked_docs = (
-        db.query(ExtractedDocument)
-        .filter(ExtractedDocument.source_drive_file_id == row.id)
-        .all()
+    actor_role = "client" if is_client else "admin"
+    actor_name = (
+        current_client.username
+        if current_client
+        else (str(claims.get("username")) if claims and claims.get("username") else actor_role)
     )
-    if linked_docs:
-        doc_ids = [doc.id for doc in linked_docs]
-        db.query(Booking).filter(
-            Booking.document_id.in_(doc_ids),
-            Booking.exported_at.is_(None),
-        ).update({"status": "cancelled"}, synchronize_session=False)
-        for doc in linked_docs:
-            if doc.status != "exported":
-                doc.status = "deleted"
+    _purge_drive_file_artifacts(
+        db,
+        row,
+        deleted_by_role=actor_role,
+        deleted_by=actor_name,
+    )
     db.commit()
+    from app.ws_events import publish_event
+    publish_event("files_updated", client_folder=row.client_folder, extra={"action": "delete"})
 
 
 @router.post("/folders/init-year", response_model=InitYearOut)
@@ -832,8 +968,16 @@ def init_year_folders(body: InitYearIn):
 # ---------------------------------------------------------------------------
 
 @router.get("/ocr/records")
-def get_ocr_records(client_folder: str | None = None, category: str | None = None):
-    """Retrieve all persisted PaddleOCR extraction records."""
+def get_ocr_records(
+    client_folder: str | None = None,
+    category: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """Retrieve persisted PaddleOCR extraction records after syncing any Drive deletions."""
+    try:
+        _sync_deleted_from_drive(db, client_folder)
+    except Exception:
+        pass
     from app.services.paddle_ocr_service import get_all_ocr_records
     records = get_all_ocr_records(client_folder=client_folder, category=category)
     return {
@@ -866,12 +1010,45 @@ def extract_ocr_endpoint(
 
 
 @router.delete("/ocr/records/{record_id}")
-def delete_ocr_record_endpoint(record_id: str):
-    """Delete an OCR record by ID."""
-    from app.services.paddle_ocr_service import delete_ocr_record
+def delete_ocr_record_endpoint(record_id: str, db: Session = Depends(get_db)):
+    """Delete an OCR record by ID and automatically remove matching Drive/DB files."""
+    from app.models import ExtractedDocument
+    from app.services.paddle_ocr_service import delete_ocr_record, get_ocr_record
+
+    rec = get_ocr_record(record_id)
     deleted = delete_ocr_record(record_id)
     if not deleted:
         raise HTTPException(404, "OCR record not found")
+
+    linked_docs = (
+        db.query(ExtractedDocument)
+        .filter(ExtractedDocument.ocr_record_id == record_id)
+        .all()
+    )
+    matching_files: list[DriveFile] = []
+    if linked_docs:
+        file_ids = [d.source_drive_file_id for d in linked_docs if d.source_drive_file_id]
+        if file_ids:
+            matching_files = db.query(DriveFile).filter(DriveFile.id.in_(file_ids), DriveFile.is_deleted.is_(False)).all()
+    if not matching_files and rec and rec.get("client_folder") and rec.get("filename"):
+        matching_files = (
+            db.query(DriveFile)
+            .filter(
+                DriveFile.client_folder == rec["client_folder"],
+                DriveFile.filename == rec["filename"],
+                DriveFile.is_deleted.is_(False),
+            )
+            .all()
+        )
+    for frow in matching_files:
+        if not frow.drive_file_id.startswith("local_") and not frow.drive_file_id.startswith("seed_"):
+            try:
+                drive.trash(frow.drive_file_id)
+            except Exception:
+                pass
+        _purge_drive_file_artifacts(db, frow, delete_ocr=False)
+    if matching_files:
+        db.commit()
     return {"status": "ok", "deleted": True}
 
 

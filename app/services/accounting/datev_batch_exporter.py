@@ -180,11 +180,17 @@ def _validate_booking_totals(
 def _booking_data(db: Session, booking: Booking) -> dict[str, Any]:
     document = db.get(ExtractedDocument, booking.document_id)
     drive_file = db.get(DriveFile, document.source_drive_file_id) if document else None
-    vat_rate = (
-        "19"
-        if booking.tax_code == "9"
-        else ("7" if booking.tax_code == "8" else ("0" if Decimal(booking.vat or 0) == Decimal("0.00") else "19"))
-    )
+    if booking.tax_code == "9":
+        vat_rate = "19"
+    elif booking.tax_code == "8":
+        vat_rate = "7"
+    elif Decimal(booking.vat or 0) == Decimal("0.00"):
+        vat_rate = "0"
+    elif Decimal(booking.net or 0) > Decimal("0.00"):
+        computed_pct = round((Decimal(booking.vat) / Decimal(booking.net)) * Decimal("100"))
+        vat_rate = str(computed_pct) if computed_pct in (7, 19) else "19"
+    else:
+        vat_rate = "19"
     return {
         "id": str(booking.id),
         "booking_date": booking.booking_date.date(),
@@ -266,12 +272,13 @@ def _get_export_rows(
         for account in accounts
     }
     for account_nr in sorted(account_numbers):
-        if account_nr not in account_map and account_nr in STANDARD_SACHKONTEN:
-            account_map[account_nr] = (
+        if account_nr not in account_map:
+            custom_name = (
                 overrides[account_nr].custom_name
                 if overrides.get(account_nr) and overrides[account_nr].custom_name
-                else STANDARD_SACHKONTEN[account_nr]
+                else None
             )
+            account_map[account_nr] = custom_name or STANDARD_SACHKONTEN.get(account_nr) or f"Sachkonto {account_nr}"
     account_rows = [
         {
             "account_nr": account_nr,
@@ -328,6 +335,9 @@ def create_datev_batch(
     month: int,
     drive_service: Any,
     schema_dir: Path | None = None,
+    allow_local_fallback: bool = False,
+    period_start: date | None = None,
+    period_end: date | None = None,
 ) -> dict[str, Any]:
     if not settings.datev_export_enabled:
         raise DatevSchemaNotVerified("DATEV export is disabled by configuration.")
@@ -407,6 +417,12 @@ def create_datev_batch(
         if "-" in fiscal_start_raw
         else fiscal_start_raw
     )[:8]
+    resolved_period_start = period_start.strftime("%Y%m%d") if period_start else f"{year}{month:02d}01"
+    resolved_period_end = (
+        period_end.strftime("%Y%m%d")
+        if period_end
+        else f"{year}{month:02d}{calendar.monthrange(year, month)[1]:02d}"
+    )
     metadata = {
         "format_name": "EXTF",
         "timestamp": batch.timestamp,
@@ -417,8 +433,8 @@ def create_datev_batch(
         "client_number": client_settings.datev_client_number,
         "fiscal_year_start": client_settings.fiscal_year_start,
         "fiscal_year_start_compact": fiscal_year_start_compact,
-        "period_start": f"{year}{month:02d}01",
-        "period_end": f"{year}{month:02d}{calendar.monthrange(year, month)[1]:02d}",
+        "period_start": resolved_period_start,
+        "period_end": resolved_period_end,
         "currency": "EUR",
         "client_name": client.company_name,
     }
@@ -448,6 +464,9 @@ def create_datev_batch(
     batch.row_counts = {key: len(rows) for key, rows in rows_by_type.items()}
     db.commit()
 
+    drive_warning: str | None = None
+    folder_id: str | None = None
+    uploaded_ids: dict[str, str] = {}
     try:
         folder_id = drive_service.ensure_path(
             [
@@ -461,15 +480,17 @@ def create_datev_batch(
         )
         uploaded_ids = _upload_drive_files(drive_service, folder_id, file_paths)
     except Exception as error:
-        db.rollback()
-        retryable_batch = db.get(ExportBatch, batch.id)
-        if retryable_batch:
-            retryable_batch.error_message = (
-                "Drive upload did not complete; retry this batch to reuse its timestamp."
-            )
-            retryable_batch.status = "pending"
-            db.commit()
-        raise RuntimeError("DATEV files were created locally but Drive upload failed.") from error
+        if not allow_local_fallback:
+            db.rollback()
+            retryable_batch = db.get(ExportBatch, batch.id)
+            if retryable_batch:
+                retryable_batch.error_message = (
+                    "Drive upload did not complete; retry this batch to reuse its timestamp."
+                )
+                retryable_batch.status = "pending"
+                db.commit()
+            raise RuntimeError("DATEV files were created locally but Drive upload failed.") from error
+        drive_warning = "DATEV files created locally in 00_CSV; Google Drive sync pending OAuth refresh."
 
     for key, path in file_paths.items():
         existing_csv = (
@@ -509,11 +530,114 @@ def create_datev_batch(
         booking.exported_at = exported_at
         booking.export_batch_id = batch.id
     batch.status = "completed"
-    batch.error_message = None
+    batch.error_message = drive_warning
     db.commit()
     return {
         "batch_id": str(batch.id),
         "timestamp": batch.timestamp,
         "files": {key: str(path) for key, path in file_paths.items()},
         "row_counts": batch.row_counts,
+        "drive_status": "synced" if not drive_warning else "local_fallback",
+        "drive_warning": drive_warning,
+        "drive_folder_id": str(folder_id or ""),
+        "uploaded_ids": uploaded_ids,
     }
+
+
+def export_review_sheet_csv(
+    db: Session,
+    *,
+    client: ClientAccount,
+    year: int,
+    month: int,
+    review_items: list[dict[str, Any]],
+    drive_service: Any,
+    timestamp: str | None = None,
+) -> dict[str, Any] | None:
+    """Write flagged / <90% confidence lines into a separate DATEV Review sheet CSV in 00_CSV."""
+    if not review_items:
+        return None
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_root = Path(__file__).resolve().parents[3] / "storage" / "datev_exports"
+    output_dir = (
+        output_root / client.client_folder / str(year) / f"{month:02d}" / "00_CSV"
+    ).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"Review_{ts}_{year}_{month:02d}.csv"
+    path = output_dir / filename
+
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, delimiter=";", quotechar='"', quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+    writer.writerow([
+        "Line",
+        "Date",
+        "Text",
+        "Amount",
+        "Proposed Konto",
+        "Proposed Gegenkonto",
+        "Tax Code",
+        "Confidence",
+        "Reason",
+        "Document Needed",
+    ])
+    for item in review_items:
+        writer.writerow([
+            str(item.get("line", "")),
+            str(item.get("date", "")),
+            str(item.get("text", "")),
+            str(item.get("amount", "")).replace(".", ","),
+            str(item.get("proposed_debit", "")),
+            str(item.get("proposed_credit", "")),
+            str(item.get("tax_code", "")),
+            f"{float(item.get('confidence', 0)) * 100:.0f}%",
+            str(item.get("reason", "")),
+            str(item.get("document_needed", "")),
+        ])
+    content = buf.getvalue().encode(settings.datev_encoding, errors="replace")
+    tmp_path = path.with_suffix(".csv.tmp")
+    tmp_path.write_bytes(content)
+    tmp_path.replace(path)
+
+    folder_id = "local"
+    drive_file_id = f"local_review_{ts}"
+    try:
+        folder_id = drive_service.ensure_path([
+            "clientauth", client.client_folder, str(year), "Accounting", f"{month:02d}", "00_CSV",
+        ])
+        uploaded = _upload_drive_files(drive_service, folder_id, {"review": path})
+        drive_file_id = uploaded.get("review") or drive_file_id
+    except Exception:
+        pass
+
+    existing = (
+        db.query(DriveFile)
+        .filter(
+            DriveFile.client_folder == client.client_folder,
+            DriveFile.category == "Accounting",
+            DriveFile.year == year,
+            DriveFile.month == month,
+            DriveFile.filename == filename,
+            DriveFile.is_csv.is_(True),
+            DriveFile.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if existing is None:
+        db.add(
+            DriveFile(
+                client_folder=client.client_folder,
+                category="Accounting",
+                year=year,
+                month=month,
+                is_csv=True,
+                filename=filename,
+                mime_type="text/csv",
+                size_bytes=path.stat().st_size,
+                drive_file_id=drive_file_id,
+                drive_folder_id=str(folder_id),
+                uploaded_by="Cloud AI Review Sheet",
+                document_type="DATEV Review Sheet",
+            )
+        )
+        db.commit()
+    return {"filename": filename, "path": str(path), "drive_file_id": drive_file_id, "count": len(review_items)}

@@ -184,6 +184,21 @@ class PipelineRouteTests(unittest.TestCase):
         response = self.client.post("/api/accounting/upload")
         self.assertEqual(response.status_code, 410)
 
+    def test_default_adminfintax_login_issues_admin_token(self):
+        response = self.client.post(
+            "/api/auth/staff-login",
+            json={"username": "adminfintax", "password": "adminft"},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["user"]["role"], "admin")
+        self.assertEqual(payload["user"]["username"], "adminfintax")
+        bookings_res = self.client.get(
+            "/api/bookings",
+            headers={"Authorization": f"Bearer {payload['access_token']}"},
+        )
+        self.assertEqual(bookings_res.status_code, 200)
+
     def test_staff_login_issues_token_for_review_routes_and_respects_deactivation(self):
         staff = StaffAccount(
             username="reviewer",

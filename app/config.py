@@ -1,4 +1,3 @@
-import os
 from decimal import Decimal
 from pathlib import Path
 from pydantic import SecretStr
@@ -11,7 +10,7 @@ _ALT_ENV_PATH = _BACKEND_DIR.parent / ".env"
 
 env_file_to_use = str(_ENV_PATH) if _ENV_PATH.exists() else (str(_ALT_ENV_PATH) if _ALT_ENV_PATH.exists() else ".env")
 
-DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6"
 
 
 class Settings(BaseSettings):
@@ -32,7 +31,7 @@ class Settings(BaseSettings):
     google_refresh_token: str | None = None
 
     anthropic_api_key: SecretStr | None = None
-    booking_review_confidence_threshold: Decimal = Decimal("0.80")
+    booking_review_confidence_threshold: Decimal = Decimal("0.90")
 
     datev_export_enabled: bool = True
     datev_schema_dir: str = str(_BACKEND_DIR / "data" / "datev_verified")

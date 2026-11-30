@@ -41,6 +41,9 @@ class DriveFile(Base):
     uploaded_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    deleted_by_role: Mapped[str | None] = mapped_column(String(30), nullable=True, default=None)
+    deleted_by: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     warning: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
     document_type: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
 
@@ -219,6 +222,10 @@ class Booking(Base):
     export_batch_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("export_batch.id"), nullable=True
     )
+    # Bank-statement pipeline fields (added for DATEV EXTF deterministic pipeline)
+    statement_line_no: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    line_part: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    signed_amount: Mapped[Any | None] = mapped_column(Numeric(14, 2), nullable=True)
 
 
 class ExportBatch(Base):
@@ -240,6 +247,10 @@ class ExportBatch(Base):
     row_counts: Mapped[dict[str, int] | None] = mapped_column(JSON, nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # For superseding old export batches on re-run
+    superseded_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
 
 
 class AnthropicBatchRun(Base):
@@ -306,3 +317,30 @@ class BookingAudit(Base):
     before: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     after: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ClientCounterpartyRule(Base):
+    """
+    Per-client learned mapping rule.  When an advisor confirms a Review booking
+    the mapping is saved here so the same payee bypasses the LLM on future runs.
+    """
+    __tablename__ = "client_counterparty_rule"
+    __table_args__ = (
+        UniqueConstraint(
+            "client_id", "counterparty_name_normalized",
+            name="uq_client_counterparty_rule",
+        ),
+        Index("ix_ccr_client_name", "client_id", "counterparty_name_normalized"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("client_accounts.id"), index=True)
+    counterparty_name_normalized: Mapped[str] = mapped_column(String(120))
+    debit_account: Mapped[str] = mapped_column(String(5))
+    credit_account: Mapped[str] = mapped_column(String(5))
+    tax_code: Mapped[str] = mapped_column(String(10), default="")
+    confirmed_count: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

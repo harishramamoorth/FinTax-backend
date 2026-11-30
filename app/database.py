@@ -46,8 +46,22 @@ def ensure_tables(eng=None):
     if _TABLES_ENSURED:
         return
     try:
+        from sqlalchemy import inspect, text
         from . import models  # noqa: F401 - registers models
-        Base.metadata.create_all(bind=eng or engine)
+
+        target_engine = eng or engine
+        Base.metadata.create_all(bind=target_engine)
+        inspector = inspect(target_engine)
+        if inspector.has_table("drive_files"):
+            existing_cols = {col["name"] for col in inspector.get_columns("drive_files")}
+            with target_engine.begin() as conn:
+                if "deleted_by_role" not in existing_cols:
+                    conn.execute(text("ALTER TABLE drive_files ADD COLUMN deleted_by_role VARCHAR(30)"))
+                if "deleted_by" not in existing_cols:
+                    conn.execute(text("ALTER TABLE drive_files ADD COLUMN deleted_by VARCHAR(100)"))
+                if "deleted_at" not in existing_cols:
+                    col_type = "TIMESTAMP WITH TIME ZONE" if "postgresql" in str(target_engine.url) else "DATETIME"
+                    conn.execute(text(f"ALTER TABLE drive_files ADD COLUMN deleted_at {col_type}"))
         _TABLES_ENSURED = True
     except Exception as err:
         logger.warning("Table verification notice: %s", err)

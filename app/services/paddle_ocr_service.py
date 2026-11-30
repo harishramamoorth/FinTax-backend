@@ -422,7 +422,6 @@ def delete_ocr_record(record_id: str) -> bool:
     records[:] = [r for r in records if r.get("id") != record_id]
     if len(records) < initial_len:
         _persist_cache()
-        # Clean up files in FILES_DIR
         for p in FILES_DIR.glob(f"{record_id}_*"):
             try:
                 p.unlink()
@@ -430,6 +429,45 @@ def delete_ocr_record(record_id: str) -> bool:
                 pass
         return True
     return False
+
+
+def delete_matching_ocr_records(
+    client_folder: str | None = None,
+    filename: str | None = None,
+    record_id: str | None = None,
+) -> int:
+    """Remove persisted PaddleOCR records matching record_id or (client_folder, filename)."""
+    records = _load_cache()
+    removed_ids: list[str] = []
+    kept: list[dict[str, Any]] = []
+    cf_norm = (client_folder or "").strip().lower()
+    fn_norm = (filename or "").strip().lower()
+    for rec in records:
+        rid = str(rec.get("id") or "")
+        match_id = bool(record_id and rid == record_id)
+        match_file = bool(
+            cf_norm
+            and fn_norm
+            and not rid.startswith("ocr-seed-")
+            and str(rec.get("client_folder") or "").strip().lower() == cf_norm
+            and str(rec.get("filename") or "").strip().lower() == fn_norm
+        )
+        if match_id or match_file:
+            if rid:
+                removed_ids.append(rid)
+        else:
+            kept.append(rec)
+
+    if removed_ids:
+        records[:] = kept
+        _persist_cache()
+        for rid in removed_ids:
+            for p in FILES_DIR.glob(f"{rid}_*"):
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+    return len(removed_ids)
 
 
 def _extract_pdf_pages_and_text(file_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
@@ -909,7 +947,7 @@ def extract_with_paddle_ocr(
         "warning": final_warning,
         "required_fields_status": val_status,
         "lines_count": len(lines_output),
-        "raw_text": full_text,
+        "raw_text": full_text[:30000],
         "lines": lines_output[:80],
         "entities": entities,
         "skr03_account": skr03_acc,

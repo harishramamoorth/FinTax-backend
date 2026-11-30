@@ -31,6 +31,8 @@ class DriveService:
         self._path_cache: dict[str, str] = {}         # "part1/part2/..." -> folder_id
         self._lock = threading.Lock()
         self._upload_slots = threading.BoundedSemaphore(5)  # max 5 parallel uploads
+        self._verified_folders: dict[str, float] = {}
+        self.last_auth_error: str | None = None
         self._load_cache()
 
     def _load_cache(self) -> None:
@@ -80,10 +82,33 @@ class DriveService:
         return build("drive", "v3", credentials=self._creds, cache_discovery=False)
 
     # ---------- folders ----------
+    def _is_folder_active(self, svc, folder_id: str) -> bool:
+        import time
+
+        now = time.monotonic()
+        if now - self._verified_folders.get(folder_id, 0.0) < 30.0:
+            return True
+        try:
+            meta = svc.files().get(
+                fileId=folder_id,
+                fields="id,trashed",
+                supportsAllDrives=True,
+            ).execute(num_retries=1)
+            if meta.get("trashed"):
+                return False
+            self._verified_folders[folder_id] = now
+            return True
+        except Exception:
+            return False
+
     def _get_or_create_folder(self, svc, name: str, parent_id: str) -> str:
         key = (parent_id, name)
         if key in self._cache:
-            return self._cache[key]
+            cached_id = self._cache[key]
+            if self._is_folder_active(svc, cached_id):
+                return cached_id
+            self._cache.pop(key, None)
+            self._verified_folders.pop(cached_id, None)
 
         safe = name.replace("\\", "\\\\").replace("'", "\\'")
         q = (
@@ -108,21 +133,36 @@ class DriveService:
         return folder_id
 
     def ensure_path(self, parts: list[str]) -> str:
-        """Create/find root/<parts...> and return the last folder's ID with 0ms cache lookups."""
+        """Create/find root/<parts...> and return an active (non-trashed) folder ID."""
         path_key = "/".join(parts)
-        if path_key in self._path_cache:
-            return self._path_cache[path_key]
-
         svc = self._svc()
+        if path_key in self._path_cache:
+            cached_path_id = self._path_cache[path_key]
+            if self._is_folder_active(svc, cached_path_id):
+                return cached_path_id
+            self._path_cache.pop(path_key, None)
+            self._verified_folders.pop(cached_path_id, None)
+
         with self._lock:  # prevents duplicate folders from concurrent uploads
             if path_key in self._path_cache:
-                return self._path_cache[path_key]
+                cached_path_id = self._path_cache[path_key]
+                if self._is_folder_active(svc, cached_path_id):
+                    return cached_path_id
+                self._path_cache.pop(path_key, None)
+                self._verified_folders.pop(cached_path_id, None)
 
-            parent = settings.drive_root_folder_id
-            for part in parts:
-                parent = self._get_or_create_folder(svc, part, parent)
+            try:
+                parent = settings.drive_root_folder_id
+                for part in parts:
+                    parent = self._get_or_create_folder(svc, part, parent)
+                self.last_auth_error = None
+            except Exception as exc:
+                self.last_auth_error = str(exc)
+                raise
 
             self._path_cache[path_key] = parent
+            import time
+            self._verified_folders[parent] = time.monotonic()
             self._save_cache()
             return parent
 
@@ -148,11 +188,30 @@ class DriveService:
         fileobj.seek(0)
         media = MediaIoBaseUpload(fileobj, mimetype=mime, resumable=size > 5 * 1024 * 1024)
         with self._upload_slots:
-            created = self._svc().files().create(
-                body={"name": filename, "parents": [folder_id]},
-                media_body=media, fields="id", supportsAllDrives=True,
-            ).execute(num_retries=2)
-        return created["id"]
+            try:
+                created = self._svc().files().create(
+                    body={"name": filename, "parents": [folder_id]},
+                    media_body=media, fields="id", supportsAllDrives=True,
+                ).execute(num_retries=2)
+                self.last_auth_error = None
+                return created["id"]
+            except Exception as exc:
+                self.last_auth_error = str(exc)
+                raise
+
+    def check_connection(self) -> tuple[bool, str | None]:
+        """Verify live Google Drive access without mutating folders."""
+        try:
+            self._svc().files().get(
+                fileId=settings.drive_root_folder_id,
+                fields="id,name",
+                supportsAllDrives=True,
+            ).execute(num_retries=1)
+            self.last_auth_error = None
+            return True, None
+        except Exception as exc:
+            self.last_auth_error = str(exc)
+            return False, self.last_auth_error
 
     def stream(self, drive_file_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
         svc = self._svc()
@@ -178,6 +237,26 @@ class DriveService:
             fileId=drive_file_id, body={"trashed": True}, supportsAllDrives=True
         ).execute(num_retries=5)
 
+    def is_file_active(self, drive_file_id: str) -> bool:
+        """Return False only when Google Drive confirms the file is trashed or 404 Not Found."""
+        from googleapiclient.errors import HttpError
+
+        try:
+            meta = self._svc().files().get(
+                fileId=drive_file_id,
+                fields="id,trashed",
+                supportsAllDrives=True,
+            ).execute(num_retries=1)
+            self.last_auth_error = None
+            return not bool(meta.get("trashed"))
+        except HttpError as http_err:
+            if getattr(http_err, "resp", None) is not None and http_err.resp.status == 404:
+                return False
+            return True
+        except Exception as exc:
+            self.last_auth_error = str(exc)
+            return True
+
     def list_files(self, folder_id: str) -> list[dict]:
         """List active non-trashed files directly under a folder ID."""
         try:
@@ -186,11 +265,57 @@ class DriveService:
             res = svc.files().list(
                 q=q, fields="files(id, name, mimeType, size, createdTime, modifiedTime)",
                 supportsAllDrives=True, includeItemsFromAllDrives=True, pageSize=1000
-            ).execute(num_retries=3)
+            ).execute(num_retries=2)
+            self.last_auth_error = None
             return res.get("files", [])
         except Exception as e:
-            print(f"Notice listing Drive folder {folder_id}: {e}")
+            self.last_auth_error = str(e)
+            logger.warning("Listing Drive folder %s failed: %s", folder_id, e)
             return []
+
+    def list_files_in_folders(self, folder_ids: set[str] | list[str]) -> dict[str, set[str]]:
+        """Batch-list active non-trashed file IDs across multiple parent folders in minimal API calls."""
+        unique_ids = [str(fid).strip() for fid in folder_ids if str(fid).strip()]
+        result: dict[str, set[str]] = {fid: set() for fid in unique_ids}
+        if not unique_ids:
+            return result
+        try:
+            svc = self._svc()
+            chunk_size = 20
+            for idx in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[idx : idx + chunk_size]
+                parent_clause = " or ".join(f"'{fid}' in parents" for fid in chunk)
+                q = f"({parent_clause}) and trashed = false"
+                page_token = None
+                while True:
+                    res = (
+                        svc.files()
+                        .list(
+                            q=q,
+                            fields="nextPageToken, files(id, parents)",
+                            supportsAllDrives=True,
+                            includeItemsFromAllDrives=True,
+                            pageSize=1000,
+                            pageToken=page_token,
+                        )
+                        .execute(num_retries=2)
+                    )
+                    for item in res.get("files", []):
+                        file_id = item.get("id")
+                        if not file_id:
+                            continue
+                        for parent_id in item.get("parents") or []:
+                            if parent_id in result:
+                                result[parent_id].add(str(file_id))
+                    page_token = res.get("nextPageToken")
+                    if not page_token:
+                        break
+            self.last_auth_error = None
+            return result
+        except Exception as e:
+            self.last_auth_error = str(e)
+            logger.warning("Batch listing Drive folders failed: %s", e)
+            return {}
 
 
 drive = DriveService()

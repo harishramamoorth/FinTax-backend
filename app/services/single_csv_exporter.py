@@ -5,12 +5,14 @@ Extracts OCR text & structured metadata and generates a clean, standardized sing
 
 import csv
 import io
-import os
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 import pypdf
+
+logger = logging.getLogger("fintax.single_csv")
 
 
 def extract_text_and_entities(file_bytes: bytes, filename: str, category: str, document_type: str | None = None) -> dict[str, Any]:
@@ -28,7 +30,7 @@ def extract_text_and_entities(file_bytes: bytes, filename: str, category: str, d
                 pages_text.append(pt.strip())
         text_content = "\n".join(pages_text)
     except Exception as e:
-        print(f"PDF extraction note for {filename}: {e}")
+        logger.warning("PDF extraction fallback for %s: %s", filename, e)
         text_content = f"[OCR Text fallback for {filename}]"
 
     cleaned_text = text_content.strip()

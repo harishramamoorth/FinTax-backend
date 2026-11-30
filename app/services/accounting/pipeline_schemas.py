@@ -45,6 +45,14 @@ class StrictSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class LlmResponseSchema(BaseModel):
+    """Base for schemas that parse Cloud AI (LLM) responses.
+    Uses 'ignore' instead of 'forbid' so that extra fields Claude occasionally
+    adds (e.g. 'currency', 'note') do not cause a ValidationError and trigger
+    the expensive retry round-trip."""
+    model_config = ConfigDict(extra="ignore")
+
+
 class DocumentClassification(StrictSchema):
     doc_type: Literal[
         "invoice_incoming",
@@ -166,3 +174,81 @@ class BookingMapping(StrictSchema):
     @classmethod
     def parse_booking_amounts(cls, value: object) -> Decimal:
         return parse_decimal(value)
+
+
+class BatchBookingMappingItem(BookingMapping):
+    group_sig: str
+
+
+class BatchBookingMapping(LlmResponseSchema):
+    mappings: list[BatchBookingMappingItem] = Field(default_factory=list)
+
+
+class CloudAiExtractedEntry(LlmResponseSchema):
+    statement_line_no: int | None = None
+    booking_date: date | None = None
+    counterparty_name: str = Field(min_length=1, max_length=120)
+    counterparty_kind: Literal["supplier", "customer", "authority", "bank_or_transit"]
+    counterparty_iban: str | None = None
+    vat_id: str | None = None
+    reference: str | None = None
+    description: str = Field(min_length=1, max_length=240)
+    direction: Literal["outgoing", "incoming"]
+    gross_amount: Decimal
+    vat_rate: Literal["0", "7", "19"]
+    net_amount: Decimal
+    vat_amount: Decimal
+    is_explicit_split: bool = False
+    is_reverse_charge_13b: bool = False
+    is_entertainment_bewirtung: bool = False
+    is_fixed_asset_over_800: bool = False
+    document_needed: str | None = None
+    confidence: Decimal = Field(ge=0, le=1)
+
+    @field_validator("gross_amount", "net_amount", "vat_amount", mode="before")
+    @classmethod
+    def parse_entry_amounts(cls, value: object) -> Decimal:
+        try:
+            return abs(parse_decimal(value))
+        except (ValueError, Exception):
+            # Claude occasionally returns OCR garbage (e.g. '4olean', 'n/a', '').
+            # Return zero so the entry is filtered out by the gross_amount <= 0 guard
+            # in cloud_ai_engine rather than crashing the entire document pipeline.
+            return Decimal("0.00")
+
+    @field_validator("booking_date", mode="before")
+    @classmethod
+    def parse_entry_date(cls, value: object) -> date | None:
+        return parse_date(value)
+
+    @field_validator("vat_rate", mode="before")
+    @classmethod
+    def normalize_vat_rate(cls, value: object) -> str:
+        text = str(value or "0").replace("%", "").strip()
+        if text in {"19", "19.0", "19.00"}:
+            return "19"
+        if text in {"7", "7.0", "7.00"}:
+            return "7"
+        return "0"
+
+
+class CloudAiPageExtraction(LlmResponseSchema):
+    doc_type: Literal["bank_statement", "invoice_incoming", "invoice_outgoing", "receipt", "other"]
+    bank_name: str | None = None
+    statement_period_start: date | None = None
+    statement_period_end: date | None = None
+    opening_balance: Decimal | None = None
+    closing_balance: Decimal | None = None
+    items: list[CloudAiExtractedEntry] = Field(default_factory=list)
+
+    @field_validator("opening_balance", "closing_balance", mode="before")
+    @classmethod
+    def parse_optional_balances(cls, value: object) -> Decimal | None:
+        if value is None or value == "":
+            return None
+        return parse_decimal(value)
+
+    @field_validator("statement_period_start", "statement_period_end", mode="before")
+    @classmethod
+    def parse_optional_period_dates(cls, value: object) -> date | None:
+        return parse_date(value)

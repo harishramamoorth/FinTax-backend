@@ -322,6 +322,7 @@ def validate_account_mapping(
     if debit_account == credit_account:
         issues.append("Debit and credit accounts must differ.")
 
+    has_automatic_vat = False
     for account_nr in (debit_account, credit_account):
         if not account_nr.isdigit():
             issues.append(f"Account {account_nr!r} must contain digits only.")
@@ -369,11 +370,19 @@ def validate_account_mapping(
         if legal_form == "ug_gmbh" and 1800 <= int(account_nr) <= 1899:
             issues.append(f"Owner/private account {account_nr} is invalid for a UG/GmbH.")
 
-        if tax_code and ({"AM", "AV"} & set(flags)):
-            issues.append(f"Automatic VAT account {account_nr} must not use a tax code.")
+        if {"AM", "AV"} & set(flags):
+            has_automatic_vat = True
+            if tax_code:
+                issues.append(f"Automatic VAT account {account_nr} must not use a tax code.")
 
     if round_money(net + vat) != round_money(gross):
         issues.append("Net plus VAT does not equal gross.")
+
+    def _is_balance_or_person(acct: str) -> bool:
+        return (len(acct) == 5 and acct.isdigit()) or (len(acct) == 4 and acct.startswith("1"))
+
+    if tax_code and _is_balance_or_person(debit_account) and _is_balance_or_person(credit_account):
+        issues.append("Balance-sheet payment entries (bank vs Debitor/Kreditor) must not carry a VAT tax code.")
     if doc_type == "invoice_incoming" and not (
         credit_account.isdigit()
         and PERSONAL_SUPPLIER_MIN
@@ -388,7 +397,7 @@ def validate_account_mapping(
         <= PERSONAL_CUSTOMER_MAX
     ):
         issues.append("Outgoing invoices must debit a customer personal account.")
-    if tax_code_by_vat_rate is not None and vat != 0:
+    if not has_automatic_vat and tax_code_by_vat_rate is not None and vat != 0:
         rate = str(round((vat / net * Decimal("100")) if net else Decimal("0"), 2))
         rate = format(Decimal(rate).normalize(), "f")
         expected = tax_code_by_vat_rate.get(rate)

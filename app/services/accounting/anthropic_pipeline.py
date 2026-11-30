@@ -56,6 +56,7 @@ def call_structured(
     user_prompt: str,
     result_model: type[T],
     cache_system_prompt: bool = False,
+    max_tokens: int = 3000,
 ) -> tuple[T, str]:
     api_key = settings.anthropic_api_key
     if api_key is None or not api_key.get_secret_value().strip():
@@ -79,15 +80,16 @@ def call_structured(
     else:
         system_content = system_prompt
     validation_feedback = ""
+    active_tool_choice: dict[str, str] = {"type": "tool", "name": "submit_result"}
 
     for validation_attempt in range(2):
         response = None
         started = time.monotonic()
-        for retry in range(3):
+        for retry in range(4):
             try:
                 response = client.messages.create(
                     model=model_name,
-                    max_tokens=3000,
+                    max_tokens=max_tokens,
                     system=system_content,
                     messages=[
                         {
@@ -102,11 +104,18 @@ def call_structured(
                             "input_schema": schema,
                         }
                     ],
-                    tool_choice={"type": "tool", "name": "submit_result"},
+                    tool_choice=active_tool_choice,
                 )
                 break
             except APIStatusError as error:
                 status_code = error.status_code
+                if (
+                    status_code == 400
+                    and "tool_choice" in str(error).lower()
+                    and active_tool_choice.get("type") != "auto"
+                ):
+                    active_tool_choice = {"type": "auto"}
+                    continue
                 db.add(
                     LlmCallLog(
                         document_id=document_id,
@@ -119,7 +128,19 @@ def call_structured(
                     )
                 )
                 db.commit()
-                if status_code != 429 and status_code < 500 or retry == 2:
+                # Billing errors (credit balance, payment) affect ALL models and
+                # ALL retries — raise immediately without sleeping or looping.
+                error_body = str(error).lower()
+                if status_code == 402 or (
+                    status_code == 400
+                    and (
+                        "credit balance is too low" in error_body
+                        or "billing" in error_body
+                        or "payment" in error_body
+                    )
+                ):
+                    raise
+                if status_code != 429 and status_code < 500 or retry == 3:
                     raise
                 time.sleep(2**retry)
             except APIConnectionError:

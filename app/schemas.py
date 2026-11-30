@@ -40,8 +40,13 @@ class FileOut(BaseModel):
     size_bytes: int
     uploaded_by: str | None
     uploaded_at: datetime
+    is_deleted: bool = False
+    deleted_by_role: str | None = None
+    deleted_by: str | None = None
+    deleted_at: datetime | None = None
     warning: str | None = None
     document_type: str | None = None
+    pipeline_status: str | None = None
 
     @computed_field
     @property

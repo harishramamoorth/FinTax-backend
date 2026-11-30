@@ -438,6 +438,8 @@ def correct_booking(
     )
     db.commit()
     db.refresh(booking)
+    from app.ws_events import publish_event
+    publish_event("booking_updated", client_folder=booking.client_folder)
     return _booking_payload(db, booking)
 
 
@@ -457,6 +459,18 @@ def approve_booking(
         raise HTTPException(422, {"message": "Booking is not valid for approval.", "reasons": issues})
 
     booking.status = "ready_for_export"
+    if booking.counterparty_id:
+        from app.services.accounting.rules_engine import save_confirmed_rule
+        cp = db.get(Counterparty, booking.counterparty_id)
+        if cp is not None:
+            save_confirmed_rule(
+                db,
+                client_id=booking.client_id,
+                counterparty_name=cp.display_name,
+                debit_account=booking.debit_account,
+                credit_account=booking.credit_account,
+                tax_code=booking.tax_code or "",
+            )
     db.add(
         BookingAudit(
             booking_id=booking.id,
@@ -468,6 +482,8 @@ def approve_booking(
     )
     db.commit()
     db.refresh(booking)
+    from app.ws_events import publish_event
+    publish_event("booking_updated", client_folder=booking.client_folder)
     return _booking_payload(db, booking)
 
 

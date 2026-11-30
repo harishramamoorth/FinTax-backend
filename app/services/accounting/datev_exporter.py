@@ -5,12 +5,12 @@ and Debitoren/Kreditoren (Type 16).
 """
 
 import csv
-import io
-import os
-import re
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger("fintax.datev")
 
 # Standard 124 DATEV Buchungsstapel column headers
 BUCHUNGEN_HEADERS = [
@@ -118,7 +118,7 @@ def read_existing_buchungen(csv_path: Path) -> list[dict[str, Any]]:
                 "buchungstext": row[13].strip(),
             })
     except Exception as e:
-        print(f"Warning reading existing buchungen from {csv_path}: {e}")
+        logger.warning("Failed reading existing Buchungen CSV %s: %s", csv_path, e)
     return bookings
 
 def find_existing_extf_files(csv_dir: Path) -> dict[str, Path]:

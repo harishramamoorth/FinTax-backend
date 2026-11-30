@@ -1,3 +1,4 @@
+import logging
 import re
 import uuid
 from typing import List
@@ -14,6 +15,8 @@ from app.auth import (
     hash_staff_password,
     verify_staff_password,
 )
+
+logger = logging.getLogger("fintax.clients")
 
 
 def _passwords_match(stored_hash: str, entered: str) -> bool:
@@ -47,9 +50,9 @@ def _bg_ensure_drive_folders(folder_name: str):
         drive.ensure_path(["clientauth", folder_name])
         for cat in ["Formation", "Payroll", "Accounting", "Correspondence"]:
             drive.ensure_path(["clientauth", folder_name, "2026", cat])
-        print(f"✅ Drive folders verified in background: clientauth/{folder_name}")
+        logger.info("Drive folders verified in background: clientauth/%s", folder_name)
     except Exception as drive_err:
-        print(f"Notice: background Drive folder init for {folder_name}: {drive_err}")
+        logger.warning("Background Drive folder init failed for %s: %s", folder_name, drive_err)
 
 
 _DEFAULT_CLIENT_SEEDED = False
@@ -80,7 +83,7 @@ def seed_default_client(db: Session):
             )
             db.add(default_client)
             db.commit()
-            print("✅ Default client 07_002_haris seeded in DB.")
+            logger.info("Default client 07_002_haris seeded in DB.")
 
         existing_fin = db.query(ClientAccount).filter(
             (ClientAccount.username == "fin") | (ClientAccount.email == "fin@fintax.client") | (ClientAccount.client_folder == "07_005_fintax")
@@ -100,7 +103,7 @@ def seed_default_client(db: Session):
             )
             db.add(fin_client)
             db.commit()
-            print("✅ Default client 07_005_fintax seeded in DB.")
+            logger.info("Default client 07_005_fintax seeded in DB.")
         else:
             if existing_fin.company_name != "Fintax":
                 existing_fin.company_name = "Fintax"
@@ -110,7 +113,32 @@ def seed_default_client(db: Session):
         _DEFAULT_CLIENT_SEEDED = True
     except Exception as e:
         db.rollback()
-        print(f"Notice during seeding: {e}")
+        logger.warning("Default client seeding failed: %s", e)
+
+
+def seed_default_staff(db: Session) -> None:
+    """Ensure the default admin account exists in staff_accounts."""
+    try:
+        existing_admin = (
+            db.query(StaffAccount)
+            .filter(StaffAccount.username.ilike("adminfintax"))
+            .first()
+        )
+        if existing_admin is None:
+            admin_account = StaffAccount(
+                username="adminfintax",
+                email="admin@fintax.de",
+                display_name="FinTax Admin",
+                password_hash=hash_staff_password("adminft", enforce_min_length=False),
+                role="admin",
+                is_active=True,
+            )
+            db.add(admin_account)
+            db.commit()
+            logger.info("Default admin account adminfintax seeded in DB.")
+    except Exception as e:
+        db.rollback()
+        logger.warning("Default admin seeding failed: %s", e)
 
 
 def _to_client_out(account: ClientAccount) -> ClientOut:
@@ -252,7 +280,7 @@ def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(g
                 for cat in ["Formation", "Payroll", "Accounting", "Correspondence"]:
                     drive.ensure_path(["clientauth", clean_folder, "2026", cat])
             except Exception as e:
-                print(f"Notice during folder update: {e}")
+                logger.warning("Drive folder update failed for %s: %s", clean_folder, e)
     if payload.country is not None:
         account.country = payload.country.strip() or "Germany"
     if payload.currency is not None:
@@ -361,6 +389,7 @@ def client_login(credentials: ClientLoginIn, background_tasks: BackgroundTasks, 
 
 @router.post("/auth/staff-login")
 def staff_login(credentials: StaffLoginIn, db: Session = Depends(get_db)):
+    seed_default_staff(db)
     username = credentials.username.strip()
     account = (
         db.query(StaffAccount)

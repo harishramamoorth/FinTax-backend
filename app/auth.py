@@ -37,8 +37,8 @@ def _jwt_secret() -> str:
     return secret
 
 
-def hash_staff_password(password: str) -> str:
-    if len(password) < 14:
+def hash_staff_password(password: str, enforce_min_length: bool = True) -> str:
+    if enforce_min_length and len(password) < 14:
         raise ValueError("Staff passwords must contain at least 14 characters.")
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac(
