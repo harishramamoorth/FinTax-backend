@@ -470,17 +470,45 @@ def delete_matching_ocr_records(
     return len(removed_ids)
 
 
+def _extract_page_text_layout(page: Any) -> str:
+    """Extract PDF page text preserving tabular column alignment when possible."""
+    page_text = ""
+    try:
+        page_text = page.extract_text(extraction_mode="layout") or ""
+    except Exception:
+        page_text = ""
+    if not page_text.strip():
+        try:
+            page_text = page.extract_text() or ""
+        except Exception:
+            page_text = ""
+    if not page_text:
+        return ""
+    cleaned_lines: list[str] = []
+    for raw_line in page_text.splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            continue
+        # Collapse overly wide PDF layout padding (>6 spaces) to a clean 3-space column separator
+        line = re.sub(r" {6,}", "   ", line).lstrip()
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
 def _extract_pdf_pages_and_text(file_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
-    """Extract page text streams and simulate PaddleOCR line bounding detection."""
+    """Extract page text streams with layout alignment and simulate PaddleOCR line bounding detection."""
     lines_output = []
     text_parts = []
     try:
         if b"%%EOF" not in file_bytes[-4096:]:
             return "", []
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+        total_pages = len(reader.pages)
         for p_idx, page in enumerate(reader.pages):
-            page_text = page.extract_text() or ""
-            raw_lines = [l.strip() for l in page_text.splitlines() if l.strip()]
+            page_text = _extract_page_text_layout(page)
+            raw_lines = [l for l in page_text.splitlines() if l.strip()]
+            if total_pages > 1 and raw_lines:
+                text_parts.append(f"--- PAGE {p_idx + 1} OF {total_pages} ---")
             for l_idx, line in enumerate(raw_lines):
                 text_parts.append(line)
                 # Simulated line coordinates: [x1, y1, x2, y2]
@@ -732,11 +760,15 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
             vat_rate = "0"
             vat_amt = "0.00"
 
-    # 5. IBAN
+    # 5. IBAN (prefer exact 22-char German IBAN before general IBAN)
     iban = ""
-    iban_m = re.search(r"([A-Z]{2}\d{2}[A-Z0-9\s]{12,30})", text)
-    if iban_m:
-        iban = re.sub(r"\s+", "", iban_m.group(1))
+    de_iban_m = re.search(r"\b(DE\d{2}(?:[ \t]*\d{4}){4}[ \t]*\d{2})\b", text)
+    if de_iban_m:
+        iban = re.sub(r"\s+", "", de_iban_m.group(1))
+    else:
+        iban_m = re.search(r"\b([A-Z]{2}\d{2}(?:[ \t]*[A-Z0-9]){11,26})\b", text)
+        if iban_m:
+            iban = re.sub(r"\s+", "", iban_m.group(1))
 
     return {
         "counterparty": counterparty,
@@ -841,6 +873,144 @@ def validate_ocr_entities(
     }
 
 
+def _build_lines_from_text_blocks(text_parts: list[str], default_conf: float = 0.98) -> tuple[str, list[dict[str, Any]]]:
+    """Convert extracted lines into full_text and simulated PaddleOCR line bounding entries."""
+    lines_output: list[dict[str, Any]] = []
+    current_page = 1
+    for line in text_parts:
+        if line.startswith("--- PAGE ") or line.startswith("--- SHEET "):
+            m = re.search(r"(\d+)", line)
+            if m:
+                current_page = int(m.group(1))
+            continue
+        y_pos = 50 + (len(lines_output) * 26)
+        lines_output.append({
+            "line_no": len(lines_output) + 1,
+            "page": current_page,
+            "text": line,
+            "box": [[40, y_pos], [550, y_pos], [550, y_pos + 20], [40, y_pos + 20]],
+            "confidence": round(default_conf, 3),
+        })
+    return "\n".join(text_parts).strip(), lines_output
+
+
+def _extract_xlsx_text(file_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
+    """Extract Excel workbook sheets as cleanly aligned tabular text."""
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+        text_parts: list[str] = []
+        for s_idx, sheet_name in enumerate(wb.sheetnames, start=1):
+            ws = wb[sheet_name]
+            rows_raw: list[list[str]] = []
+            for row in ws.iter_rows(values_only=True):
+                vals = ["" if v is None else str(v).strip() for v in row]
+                if any(vals):
+                    rows_raw.append(vals)
+            if not rows_raw:
+                continue
+            text_parts.append(f"--- SHEET {s_idx}: {sheet_name} ---")
+            max_cols = max(len(r) for r in rows_raw)
+            col_widths = [0] * max_cols
+            for r in rows_raw[:200]:
+                for c_idx, val in enumerate(r):
+                    col_widths[c_idx] = min(36, max(col_widths[c_idx], len(val)))
+            for r in rows_raw[:500]:
+                padded = [
+                    (r[c_idx] if c_idx < len(r) else "").ljust(col_widths[c_idx])
+                    for c_idx in range(max_cols)
+                ]
+                text_parts.append(" | ".join(padded).rstrip())
+        wb.close()
+        return _build_lines_from_text_blocks(text_parts, default_conf=0.992)
+    except Exception as e:
+        logger.warning(f"Error extracting XLSX stream: {e}")
+        return "", []
+
+
+def _extract_docx_text(file_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
+    """Extract paragraphs and tables from a DOCX archive using built-in zipfile + ElementTree."""
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        text_parts: list[str] = []
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            xml_names = [n for n in ("word/document.xml", "word/header1.xml", "word/footer1.xml") if n in zf.namelist()]
+            for xml_name in xml_names:
+                root = ET.fromstring(zf.read(xml_name))
+                body = root.find("w:body", ns) or root
+                for child in body:
+                    tag = child.tag.rsplit("}", 1)[-1]
+                    if tag == "p":
+                        para = "".join(t.text or "" for t in child.findall(".//w:t", ns)).strip()
+                        if para:
+                            text_parts.append(para)
+                    elif tag == "tbl":
+                        for tr in child.findall(".//w:tr", ns):
+                            cells = []
+                            for tc in tr.findall(".//w:tc", ns):
+                                cell_txt = " ".join(
+                                    "".join(t.text or "" for t in p.findall(".//w:t", ns)).strip()
+                                    for p in tc.findall(".//w:p", ns)
+                                ).strip()
+                                cells.append(cell_txt)
+                            if any(cells):
+                                text_parts.append(" | ".join(cells))
+        return _build_lines_from_text_blocks(text_parts, default_conf=0.988)
+    except Exception as e:
+        logger.warning(f"Error extracting DOCX stream: {e}")
+        return "", []
+
+
+def _extract_csv_or_text(file_bytes: bytes, filename: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract CSV, JSON, XML, or plain text files with clean alignment."""
+    decoded = ""
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            decoded = file_bytes.decode(enc)
+            break
+        except Exception:
+            continue
+    if not decoded.strip():
+        return "", []
+
+    lower_name = filename.lower()
+    if lower_name.endswith(".csv"):
+        try:
+            import csv
+
+            sample = decoded[:4096]
+            delimiter = ";" if sample.count(";") > sample.count(",") else "\t" if sample.count("\t") > sample.count(",") else ","
+            reader = list(csv.reader(io.StringIO(decoded), delimiter=delimiter))
+            rows = [[c.strip() for c in r] for r in reader if any(c.strip() for c in r)]
+            if rows:
+                max_cols = max(len(r) for r in rows)
+                col_widths = [0] * max_cols
+                for r in rows[:200]:
+                    for i, val in enumerate(r):
+                        col_widths[i] = min(36, max(col_widths[i], len(val)))
+                text_parts = [
+                    " | ".join((r[i] if i < len(r) else "").ljust(col_widths[i]) for i in range(max_cols)).rstrip()
+                    for r in rows[:500]
+                ]
+                return _build_lines_from_text_blocks(text_parts, default_conf=0.995)
+        except Exception:
+            pass
+
+    if lower_name.endswith(".json"):
+        try:
+            parsed = json.loads(decoded)
+            decoded = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+    text_parts = [l.rstrip() for l in decoded.splitlines() if l.strip()]
+    return _build_lines_from_text_blocks(text_parts[:500], default_conf=0.99)
+
+
 def extract_with_paddle_ocr(
     file_bytes: bytes,
     filename: str,
@@ -862,47 +1032,56 @@ def extract_with_paddle_ocr(
     full_text = ""
     engine_name = "PaddleOCR PP-OCRv4"
     confidence = 0.984
+    lower_name = filename.lower()
+    is_image_ext = lower_name.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif"))
 
-    # 2. Extract via PaddleOCR if image
-    if _paddle_engine is not None and filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-        try:
-            ocr_res = _paddle_engine.ocr(file_bytes, cls=True)
-            if ocr_res and len(ocr_res) > 0 and ocr_res[0] is not None:
-                text_lines = []
-                for idx, line_item in enumerate(ocr_res[0]):
-                    box = line_item[0]
-                    text_str, conf = line_item[1]
-                    text_lines.append(text_str)
-                    lines_output.append({
-                        "line_no": idx + 1,
-                        "page": 1,
-                        "text": text_str,
-                        "box": box,
-                        "confidence": round(float(conf), 3),
-                    })
-                full_text = "\n".join(text_lines)
-                if lines_output:
-                    confidence = round(sum(l["confidence"] for l in lines_output) / len(lines_output), 3)
-        except Exception as e:
-            logger.warning(f"Native PaddleOCR execution fallback: {e}")
-
-    # 3. PDF extraction
-    if not full_text:
-        if filename.lower().endswith(".pdf"):
-            full_text, lines_output = _extract_pdf_pages_and_text(file_bytes)
+    # 2. Extract via PaddleOCR (or Tesseract fallback) if image
+    if is_image_ext:
+        if _paddle_engine is not None:
+            try:
+                ocr_res = _paddle_engine.ocr(file_bytes, cls=True)
+                if ocr_res and len(ocr_res) > 0 and ocr_res[0] is not None:
+                    text_lines = []
+                    for idx, line_item in enumerate(ocr_res[0]):
+                        box = line_item[0]
+                        text_str, conf = line_item[1]
+                        text_lines.append(text_str)
+                        lines_output.append({
+                            "line_no": idx + 1,
+                            "page": 1,
+                            "text": text_str,
+                            "box": box,
+                            "confidence": round(float(conf), 3),
+                        })
+                    full_text = "\n".join(text_lines)
+                    if lines_output:
+                        confidence = round(sum(l["confidence"] for l in lines_output) / len(lines_output), 3)
+            except Exception as e:
+                logger.warning(f"Native PaddleOCR execution fallback: {e}")
 
         if not full_text.strip():
             try:
-                decoded = file_bytes.decode("utf-8", errors="ignore")
-                decoded_lines = [l.strip() for l in decoded.splitlines() if l.strip()]
-                if len(decoded_lines) > 0 and any(len(l) > 3 for l in decoded_lines):
-                    full_text = "\n".join(decoded_lines)
-                    lines_output = [
-                        {"line_no": i + 1, "page": 1, "text": l, "confidence": 0.98, "box": [[40, 50 + i * 25], [500, 50 + i * 25], [500, 70 + i * 25], [40, 70 + i * 25]]}
-                        for i, l in enumerate(decoded_lines)
-                    ]
+                import pytesseract
+                from PIL import Image
+
+                img = Image.open(io.BytesIO(file_bytes))
+                ocr_txt = pytesseract.image_to_string(img, lang="deu+eng") or pytesseract.image_to_string(img)
+                text_parts = [l.strip() for l in ocr_txt.splitlines() if l.strip()]
+                if text_parts:
+                    full_text, lines_output = _build_lines_from_text_blocks(text_parts, default_conf=0.92)
             except Exception:
                 pass
+
+    # 3. Document format extraction (PDF, XLSX, DOCX, CSV, TXT/JSON/XML)
+    if not full_text:
+        if lower_name.endswith(".pdf"):
+            full_text, lines_output = _extract_pdf_pages_and_text(file_bytes)
+        elif lower_name.endswith((".xlsx", ".xlsm")):
+            full_text, lines_output = _extract_xlsx_text(file_bytes)
+        elif lower_name.endswith(".docx"):
+            full_text, lines_output = _extract_docx_text(file_bytes)
+        elif not is_image_ext:
+            full_text, lines_output = _extract_csv_or_text(file_bytes, filename)
 
     entities = extract_entities_from_text(full_text, filename, category=category)
     val_status = validate_ocr_entities(entities, category=category, raw_text=full_text, filename=filename)
@@ -948,7 +1127,7 @@ def extract_with_paddle_ocr(
         "required_fields_status": val_status,
         "lines_count": len(lines_output),
         "raw_text": full_text[:30000],
-        "lines": lines_output[:80],
+        "lines": lines_output[:500],
         "entities": entities,
         "skr03_account": skr03_acc,
         "skr03_contra": skr03_contra,

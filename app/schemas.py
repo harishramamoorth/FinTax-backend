@@ -128,3 +128,23 @@ class ClientLoginOut(BaseModel):
 class StaffLoginIn(BaseModel):
     username: str
     password: str
+
+
+class StaffCreate(BaseModel):
+    username: str
+    email: str
+    display_name: str
+    password: str
+    role: str = "staff"
+
+
+class StaffOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    username: str
+    email: str
+    display_name: str
+    role: str
+    is_active: bool
+    created_at: datetime

@@ -344,3 +344,153 @@ class ClientCounterpartyRule(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class MoneyAccount(Base):
+    """Saved bank or cash account belonging to a client."""
+    __tablename__ = "money_accounts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"acct-{uuid.uuid4().hex[:12]}")
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    type: Mapped[str] = mapped_column(String(16), index=True)  # bank | cash
+    country: Mapped[str] = mapped_column(String(8), default="DE")
+    bank_name: Mapped[str] = mapped_column(String(120), default="")
+    bic: Mapped[str] = mapped_column(String(32), default="")
+    iban: Mapped[str] = mapped_column(String(64), default="", index=True)
+    account_no: Mapped[str] = mapped_column(String(80), default="")
+    currency: Mapped[str] = mapped_column(String(8), default="EUR")
+    cash_method: Mapped[str] = mapped_column(String(120), default="")
+    custodian: Mapped[str] = mapped_column(String(120), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MoneyStatement(Base):
+    """Bank or Cash statement uploaded by a client for a given month."""
+    __tablename__ = "money_statements"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"stmt-{uuid.uuid4().hex[:12]}")
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    type: Mapped[str] = mapped_column(String(16), index=True)  # bank | cash
+    country: Mapped[str] = mapped_column(String(8), default="DE")
+    bank_name: Mapped[str] = mapped_column(String(120), default="")
+    bic: Mapped[str] = mapped_column(String(32), default="")
+    iban: Mapped[str] = mapped_column(String(64), default="", index=True)
+    account_no: Mapped[str] = mapped_column(String(80), default="")
+    cash_method: Mapped[str] = mapped_column(String(120), default="")
+    custodian: Mapped[str] = mapped_column(String(120), default="")
+    linked_bank_account_id: Mapped[str] = mapped_column(String(64), default="")
+    currency: Mapped[str] = mapped_column(String(8), default="EUR")
+    month: Mapped[str] = mapped_column(String(32), index=True)  # e.g. 2026-12
+    period_from: Mapped[str] = mapped_column(String(20), default="")
+    period_to: Mapped[str] = mapped_column(String(20), default="")
+    opening_balance_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    closing_balance_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    total_in_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    total_out_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    balance_status: Mapped[str] = mapped_column(String(32), default="pending")  # verified | mismatch | pending
+    balance_diff_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    iban_mismatch: Mapped[bool] = mapped_column(Boolean, default=False)
+    file_iban: Mapped[str] = mapped_column(String(64), default="")
+    file_url: Mapped[str] = mapped_column(String(500), default="")
+    file_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    source: Mapped[str] = mapped_column(String(16), default="ocr")  # ocr | csv | manual
+    uploaded_by: Mapped[str] = mapped_column(String(120), default="")
+    client_note: Mapped[str] = mapped_column(String(500), default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    drive_file_id: Mapped[str] = mapped_column(String(255), default="")
+    status: Mapped[str] = mapped_column(String(32), default="Received")  # Received | Needs attention | Verified
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MoneyTransaction(Base):
+    """Extracted transaction line belonging to a MoneyStatement."""
+    __tablename__ = "money_transactions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"tx-{uuid.uuid4().hex[:12]}")
+    statement_id: Mapped[str] = mapped_column(ForeignKey("money_statements.id", ondelete="CASCADE"), index=True)
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    date: Mapped[str] = mapped_column(String(20), index=True)  # YYYY-MM-DD
+    description: Mapped[str] = mapped_column(String(500), default="")
+    counterparty: Mapped[str] = mapped_column(String(200), default="")
+    amount_in_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    amount_out_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    currency: Mapped[str] = mapped_column(String(8), default="EUR")
+    status: Mapped[str] = mapped_column(String(24), default="unmatched", index=True)  # matched | partial | unmatched | pending
+    explained_amount_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    is_cash_withdrawal: Mapped[bool] = mapped_column(Boolean, default=False)
+    duplicate_flag: Mapped[bool] = mapped_column(Boolean, default=False)
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MoneyDocument(Base):
+    """Supporting document (invoice, receipt, fuel ticket) for spend matching."""
+    __tablename__ = "money_documents"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"doc-{uuid.uuid4().hex[:12]}")
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    drive_file_id: Mapped[str] = mapped_column(String(255), default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    document_type: Mapped[str] = mapped_column(String(120), default="Receipt")
+    vendor: Mapped[str] = mapped_column(String(200), default="")
+    date: Mapped[str] = mapped_column(String(20), default="")  # YYYY-MM-DD
+    amount_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    currency: Mapped[str] = mapped_column(String(8), default="EUR")
+    month: Mapped[str] = mapped_column(String(32), default="", index=True)
+    file_url: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MoneyMatch(Base):
+    """Link between a MoneyTransaction and a MoneyDocument (supports 1:N and N:1)."""
+    __tablename__ = "money_matches"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"match-{uuid.uuid4().hex[:12]}")
+    transaction_id: Mapped[str] = mapped_column(ForeignKey("money_transactions.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[str] = mapped_column(ForeignKey("money_documents.id", ondelete="CASCADE"), index=True)
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    matched_amount_cents: Mapped[int] = mapped_column(BigInteger, default=0)
+    match_type: Mapped[str] = mapped_column(String(16), default="auto")  # auto | manual
+    status: Mapped[str] = mapped_column(String(16), default="confirmed", index=True)  # confirmed | suggested | rejected
+    score: Mapped[int] = mapped_column(Integer, default=100)
+    matched_by: Mapped[str] = mapped_column(String(16), default="auto")  # auto | admin
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MoneyAlert(Base):
+    """Automated check alert per client and month."""
+    __tablename__ = "money_alerts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"alert-{uuid.uuid4().hex[:12]}")
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    month: Mapped[str] = mapped_column(String(32), default="", index=True)
+    statement_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    transaction_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    type: Mapped[str] = mapped_column(String(64), index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="red")  # red | yellow | info
+    message: Mapped[str] = mapped_column(String(500))
+    resolved: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    resolved_by: Mapped[str] = mapped_column(String(120), default="")
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MoneyAuditLog(Base):
+    """Immutable audit trail for money-tracking actions."""
+    __tablename__ = "money_audit_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: f"audit-{uuid.uuid4().hex[:12]}")
+    client_id: Mapped[str] = mapped_column(String(200), index=True)
+    actor_role: Mapped[str] = mapped_column(String(32), default="admin")
+    actor_name: Mapped[str] = mapped_column(String(120), default="Admin")
+    action: Mapped[str] = mapped_column(String(64))
+    target_type: Mapped[str] = mapped_column(String(32))
+    target_id: Mapped[str] = mapped_column(String(64))
+    note: Mapped[str] = mapped_column(String(500), default="")
+    before: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    after: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    details: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 
 from fastapi import FastAPI, Depends, Header, Query, Security, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
 from app import api
-from app.routers import accounting, clients, pipeline
+from app.routers import accounting, clients, money_tracking, pipeline
 from app.routers.clients import seed_default_client, seed_default_staff
 from app.auth import get_current_client, security
 
@@ -52,10 +53,51 @@ try:
 except Exception as e:
     print(f"Note: Database initialization deferred ({e})")
 
+# --- Google Drive health check on startup ---
+def _check_drive_on_startup():
+    try:
+        from app.drive_service import drive, settings
+        ok, err = drive.check_connection()
+        if ok:
+            print(f"[DRIVE] ✅  Google Drive connected OK (root folder: {settings.drive_root_folder_id})", flush=True)
+        else:
+            print(f"[DRIVE] ❌  Google Drive NOT connected: {err}", flush=True)
+            print(f"[DRIVE] ⚠️  Files will be saved locally only. Check GOOGLE_REFRESH_TOKEN / credentials in .env", flush=True)
+    except Exception as exc:
+        print(f"[DRIVE] ❌  Drive startup check failed: {exc}", flush=True)
+
+threading.Thread(target=_check_drive_on_startup, daemon=True, name="drive-health-check").start()
+
+# --- Cloud AI (Anthropic) CSV creation status check on startup ---
+def _check_cloud_ai_on_startup():
+    try:
+        from app.config import DEFAULT_ANTHROPIC_MODEL, settings
+        key_val = settings.anthropic_api_key.get_secret_value().strip() if settings.anthropic_api_key else ""
+        if not key_val:
+            print("[Cloud AI] ❌  ANTHROPIC_API_KEY not set — CSV creation: LATER (add key to .env)", flush=True)
+            return
+        import anthropic
+        client = anthropic.Anthropic(api_key=key_val, timeout=8.0)
+        client.models.list(limit=1)
+        print(
+            f"[Cloud AI] ✅  Cloud AI connected OK (model={DEFAULT_ANTHROPIC_MODEL}) — CSV creation: NOW",
+            flush=True,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "credit" in low or "billing" in low or "quota" in low:
+            print(f"[Cloud AI] ⚠️  Credits/Billing issue — CSV creation: LATER after top-up ({msg[:120]})", flush=True)
+        else:
+            print(f"[Cloud AI] ❌  Cloud AI NOT reachable — CSV creation: LATER ({msg[:120]})", flush=True)
+
+threading.Thread(target=_check_cloud_ai_on_startup, daemon=True, name="cloud-ai-health-check").start()
+
 app.include_router(api.router)
 app.include_router(accounting.router)
 app.include_router(clients.router)
 app.include_router(pipeline.router)
+app.include_router(money_tracking.router)
 
 # Support direct delete endpoint /files/{file_id} without /api prefix
 @app.delete("/files/{file_id}", status_code=204)

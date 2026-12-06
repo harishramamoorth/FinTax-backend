@@ -36,7 +36,27 @@ logger = logging.getLogger("fintax.api")
 router = APIRouter(prefix="/api", tags=["files"])
 
 CLIENT_FOLDER_RE = re.compile(r"^[A-Za-z0-9 _.\-]{1,200}$")  # blocks path tricks like "../"
-ALLOWED_EXT = {".pdf", ".csv", ".xlsx", ".xls", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".txt", ".zip"}
+ALLOWED_EXT = {
+    ".pdf", ".csv", ".xlsx", ".xlsm", ".xls", ".doc", ".docx",
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif",
+    ".txt", ".json", ".xml", ".zip",
+}
+
+
+@router.get("/drive/status", tags=["health"])
+def drive_status():
+    """Return Google Drive connection health. Called by frontend to show/hide Drive warning banners."""
+    try:
+        from app.drive_service import drive, settings
+        ok, err = drive.check_connection()
+        return {
+            "connected": ok,
+            "root_folder_id": settings.drive_root_folder_id,
+            "error": err,
+            "message": "Google Drive connected" if ok else f"Drive not reachable: {err}",
+        }
+    except Exception as exc:
+        return {"connected": False, "error": str(exc), "message": f"Drive status check failed: {exc}"}
 
 
 def _validate_client_folder(name: str) -> str:
@@ -243,10 +263,13 @@ def upload_file(
             from app.drive_service import drive
             p = Path(local_str)
             if not p.exists():
+                print(f"[DRIVE] ⚠️  Local file missing, cannot sync to Drive: {local_str}", flush=True)
                 return
+            print(f"[DRIVE] ⬆️  Uploading '{fname}' to Google Drive path: {'/'.join(parts)} ...", flush=True)
             gfolder_id = drive.ensure_path(parts)
             with open(p, "rb") as fobj:
                 gfile_id = drive.upload(gfolder_id, fname, fobj, mime_type, fsize)
+            print(f"[DRIVE] ✅  Upload saved to Drive: '{fname}' → folder={gfolder_id}, fileId={gfile_id}", flush=True)
             logger.info("Google Drive upload complete: %s -> folder %s, file ID %s", fname, gfolder_id, gfile_id)
             with SessionLocal() as sdb:
                 file_row = sdb.query(DriveFile).filter(DriveFile.id == file_uuid_val).first()
@@ -254,8 +277,10 @@ def upload_file(
                     file_row.drive_file_id = gfile_id
                     file_row.drive_folder_id = gfolder_id
                     sdb.commit()
+                    print(f"[DRIVE] 🔗  DB record updated with real Drive fileId={gfile_id}", flush=True)
         except Exception as drive_err:
-            logger.warning("Google Drive background upload failed for %s: %s", fname, drive_err)
+            print(f"[DRIVE] ❌  DRIVE UPLOAD FAILED for '{fname}': {drive_err}", flush=True)
+            logger.error("Google Drive background upload failed for %s: %s", fname, drive_err)
 
     if background_tasks:
         background_tasks.add_task(_sync_to_drive_async, file_uuid, path_parts, filename, str(local_file_path), mime, size)
@@ -307,10 +332,11 @@ def upload_file(
             if filename.lower().endswith(".pdf") and b"%%EOF" in file_bytes[-4096:]:
                 try:
                     import pypdf
+                    from app.services.paddle_ocr_service import _extract_page_text_layout
 
                     reader = pypdf.PdfReader(io.BytesIO(file_bytes))
                     for page_num, pdf_page in enumerate(reader.pages, start=1):
-                        txt = (pdf_page.extract_text() or "").strip()
+                        txt = _extract_page_text_layout(pdf_page).strip()
                         if txt:
                             pages_payload.append({"page": page_num, "text": txt})
                 except Exception:
@@ -384,6 +410,31 @@ def upload_file(
                         "Cloud AI (ANTHROPIC_API_KEY) is required to process accounting documents and generate CSVs."
                     )
             db.commit()
+            if (document_type or "").lower() not in ("bank statements", "cash statement"):
+                try:
+                    from app.models import MoneyDocument
+                    from app.services.money_tracking_service import run_reconciliation_checks, to_cents
+
+                    ent = ocr_record.get("entities") or {}
+                    gross_cents = abs(to_cents(ent.get("gross_amount") or "0"))
+                    if gross_cents > 0:
+                        period_month = f"{year}-{int(month):02d}"
+                        db.add(MoneyDocument(
+                            client_id=client_folder,
+                            drive_file_id=file_uuid,
+                            filename=filename,
+                            document_type=document_type or "Receipt",
+                            vendor=str(ent.get("counterparty") or "")[:190],
+                            date=str(ent.get("document_date") or f"{period_month}-01")[:20],
+                            amount_cents=gross_cents,
+                            currency=str(ent.get("currency") or "AED")[:8],
+                            month=period_month,
+                            file_url=f"/api/files/{file_uuid}/content",
+                        ))
+                        db.commit()
+                        run_reconciliation_checks(db, client_folder, month=period_month)
+                except Exception as money_err:
+                    logger.warning("MoneyDocument registration notice: %s", money_err)
             if not warning and background_tasks and has_ai_key:
                 background_tasks.add_task(
                     run_cloud_ai_accounting_pipeline,
@@ -930,11 +981,15 @@ def delete_file(
                 detail="Deletion window expired: Clients may only delete documents within 30 minutes of upload. Please contact your accountant or administrator to delete this document."
             )
 
-    if not is_client and not row.is_deleted and not row.drive_file_id.startswith("local_") and not row.drive_file_id.startswith("seed_"):
-        try:
-            drive.trash(row.drive_file_id)  # recoverable from Drive trash (admin delete only)
-        except Exception:
-            pass
+    # Google Drive is separate archive storage: uploaded files are saved to Drive and
+    # are NEVER deleted/trashed from Drive when deleted in the website.
+    drive_id = row.drive_file_id or ""
+    if not row.is_deleted and drive_id and not drive_id.startswith("seed_"):
+        print(
+            f"[DRIVE] ℹ️  Website delete only for '{row.filename}' (id={drive_id}) — Google Drive copy is preserved as separate storage.",
+            flush=True,
+        )
+
     actor_role = "client" if is_client else "admin"
     actor_name = (
         current_client.username
@@ -1041,11 +1096,7 @@ def delete_ocr_record_endpoint(record_id: str, db: Session = Depends(get_db)):
             .all()
         )
     for frow in matching_files:
-        if not frow.drive_file_id.startswith("local_") and not frow.drive_file_id.startswith("seed_"):
-            try:
-                drive.trash(frow.drive_file_id)
-            except Exception:
-                pass
+        # Google Drive is separate archive storage — never trash Drive files from code
         _purge_drive_file_artifacts(db, frow, delete_ocr=False)
     if matching_files:
         db.commit()

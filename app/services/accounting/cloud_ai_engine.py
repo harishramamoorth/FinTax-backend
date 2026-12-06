@@ -708,6 +708,10 @@ def run_cloud_ai_accounting_pipeline(document_id: str) -> None:
                     f"document_id={document_id} | file={filename} | client={document.client_folder}",
                     exc,
                 )
+                print(
+                    f"[Cloud AI -> DATEV CSV] CSV POSSIBLE NOW: NO (Stage 1 error — retry later) | file={filename}",
+                    flush=True,
+                )
             return
 
         detected_doc_type = "receipt"
@@ -985,6 +989,10 @@ def run_cloud_ai_accounting_pipeline(document_id: str) -> None:
                         f"document_id={document_id} | file={filename} | client={document.client_folder}",
                         exc,
                     )
+                    print(
+                        f"[Cloud AI -> DATEV CSV] CSV POSSIBLE NOW: NO (Stage 2 error — retry later) | file={filename}",
+                        flush=True,
+                    )
                 return
 
         # ---- STAGE 3: Atomically replace old unexported bookings after extraction & mapping succeed ----
@@ -1206,6 +1214,14 @@ def run_cloud_ai_accounting_pipeline(document_id: str) -> None:
             f"avg_conf={avg_conf * 100:.1f}% | model={','.join(used_models)}"
         )
         _cli_status(f"[DATEV Gates] {gate_line}")
+        if document.status == "ready_for_export":
+            _cli_status(
+                f"[Cloud AI -> DATEV CSV] CSV POSSIBLE NOW: YES (ready for export) | file={filename} | bookings={len(created_bookings)}"
+            )
+        else:
+            _cli_status(
+                f"[Cloud AI -> DATEV CSV] CSV POSSIBLE NOW: AFTER STAFF REVIEW (create LATER once {review_count} booking(s) approved) | file={filename}"
+            )
 
         n_rule_matched = sum(1 for _, _, _, sig in entry_rows_prepared if sig in rule_hits)
         n_llm_matched = len(entry_rows_prepared) - n_rule_matched

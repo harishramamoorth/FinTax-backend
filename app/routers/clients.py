@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.drive_service import drive
 from app.models import ClientAccount, StaffAccount
-from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut, StaffLoginIn
+from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut, StaffLoginIn, StaffCreate, StaffOut
+from app.ws_events import publish_event
 from app.auth import (
     create_client_token,
     create_staff_token,
@@ -228,6 +229,7 @@ def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: 
     db.add(new_account)
     db.commit()
     db.refresh(new_account)
+    publish_event("clients_updated", client_folder=new_account.client_folder, extra={"action": "create"})
 
     return _to_client_out(new_account)
 
@@ -290,6 +292,7 @@ def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(g
 
     db.commit()
     db.refresh(account)
+    publish_event("clients_updated", client_folder=account.client_folder, extra={"action": "update"})
     return _to_client_out(account)
 
 
@@ -312,6 +315,7 @@ def delete_client(client_id: str, db: Session = Depends(get_db)):
     if account:
         account.is_active = False
         db.commit()
+        publish_event("clients_updated", client_folder=account.client_folder, extra={"action": "delete"})
     return None
 
 
@@ -417,3 +421,93 @@ def staff_login(credentials: StaffLoginIn, db: Session = Depends(get_db)):
             "role": account.role,
         },
     }
+
+
+@router.get("/staff", response_model=List[StaffOut])
+def list_staff(db: Session = Depends(get_db)):
+    """List all active staff and admin accounts."""
+    seed_default_staff(db)
+    return (
+        db.query(StaffAccount)
+        .filter(StaffAccount.is_active.is_(True))
+        .order_by(StaffAccount.created_at.desc())
+        .all()
+    )
+
+
+@router.post("/staff", response_model=StaffOut, status_code=status.HTTP_201_CREATED)
+def create_staff(payload: StaffCreate, db: Session = Depends(get_db)):
+    """Create (or reactivate) a staff/admin account so they can immediately sign in."""
+    seed_default_staff(db)
+    clean_user = payload.username.strip().lower()
+    clean_email = payload.email.strip().lower()
+    clean_name = payload.display_name.strip() or clean_user
+    clean_role = payload.role.strip().lower() if payload.role else "staff"
+    if clean_role not in {"staff", "admin"}:
+        clean_role = "staff"
+    if not clean_user:
+        raise HTTPException(status_code=400, detail="Username is required.")
+    if not clean_email or "@" not in clean_email:
+        raise HTTPException(status_code=400, detail="A valid email address is required.")
+    if not payload.password or not payload.password.strip():
+        raise HTTPException(status_code=400, detail="Password is required.")
+
+    existing = (
+        db.query(StaffAccount)
+        .filter((StaffAccount.username.ilike(clean_user)) | (StaffAccount.email.ilike(clean_email)))
+        .first()
+    )
+    if existing:
+        if existing.is_active:
+            if existing.username.lower() == clean_user:
+                raise HTTPException(status_code=400, detail=f"Staff username '{payload.username}' already exists.")
+            raise HTTPException(status_code=400, detail=f"Staff email '{payload.email}' already exists.")
+        # Reactivate previously deactivated staff member
+        existing.username = clean_user
+        existing.email = clean_email
+        existing.display_name = clean_name
+        existing.password_hash = hash_staff_password(payload.password.strip(), enforce_min_length=False)
+        existing.role = clean_role
+        existing.is_active = True
+        db.commit()
+        db.refresh(existing)
+        publish_event("staff_updated", extra={"action": "create"})
+        return existing
+
+    account = StaffAccount(
+        username=clean_user,
+        email=clean_email,
+        display_name=clean_name,
+        password_hash=hash_staff_password(payload.password.strip(), enforce_min_length=False),
+        role=clean_role,
+        is_active=True,
+    )
+    db.add(account)
+    db.commit()
+    db.refresh(account)
+    publish_event("staff_updated", extra={"action": "create"})
+    return account
+
+
+@router.delete("/staff/{staff_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_staff(staff_id: str, db: Session = Depends(get_db)):
+    """Deactivate a staff account so they can no longer sign in."""
+    account = None
+    try:
+        val_uuid = uuid.UUID(staff_id)
+        account = db.query(StaffAccount).filter(StaffAccount.id == val_uuid).first()
+    except Exception:
+        pass
+    if not account:
+        account = (
+            db.query(StaffAccount)
+            .filter((StaffAccount.username.ilike(staff_id)) | (StaffAccount.email.ilike(staff_id)))
+            .first()
+        )
+    if account:
+        if account.username.lower() == "adminfintax":
+            raise HTTPException(status_code=400, detail="Cannot deactivate the primary administrator account.")
+        account.is_active = False
+        db.commit()
+        publish_event("staff_updated", extra={"action": "delete"})
+    return None

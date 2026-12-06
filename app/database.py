@@ -62,6 +62,38 @@ def ensure_tables(eng=None):
                 if "deleted_at" not in existing_cols:
                     col_type = "TIMESTAMP WITH TIME ZONE" if "postgresql" in str(target_engine.url) else "DATETIME"
                     conn.execute(text(f"ALTER TABLE drive_files ADD COLUMN deleted_at {col_type}"))
+        _money_migrations = {
+            "money_statements": [
+                ("account_id", "VARCHAR(64) DEFAULT ''"),
+                ("country", "VARCHAR(8) DEFAULT 'DE'"),
+                ("bic", "VARCHAR(32) DEFAULT ''"),
+                ("linked_bank_account_id", "VARCHAR(64) DEFAULT ''"),
+                ("period_from", "VARCHAR(20) DEFAULT ''"),
+                ("period_to", "VARCHAR(20) DEFAULT ''"),
+                ("file_hash", "VARCHAR(64) DEFAULT ''"),
+                ("source", "VARCHAR(16) DEFAULT 'ocr'"),
+                ("uploaded_by", "VARCHAR(120) DEFAULT ''"),
+                ("client_note", "VARCHAR(500) DEFAULT ''"),
+            ],
+            "money_transactions": [("currency", "VARCHAR(8) DEFAULT 'EUR'")],
+            "money_matches": [
+                ("status", "VARCHAR(16) DEFAULT 'confirmed'"),
+                ("score", "INTEGER DEFAULT 100"),
+                ("matched_by", "VARCHAR(16) DEFAULT 'auto'"),
+            ],
+            "money_alerts": [("resolved_by", "VARCHAR(120) DEFAULT ''")],
+            "money_audit_logs": [
+                ("before", "JSON"),
+                ("after", "JSON"),
+            ],
+        }
+        for tbl_name, cols in _money_migrations.items():
+            if inspector.has_table(tbl_name):
+                existing = {c["name"] for c in inspector.get_columns(tbl_name)}
+                with target_engine.begin() as conn:
+                    for col_name, col_def in cols:
+                        if col_name not in existing:
+                            conn.execute(text(f"ALTER TABLE {tbl_name} ADD COLUMN {col_name} {col_def}"))
         _TABLES_ENSURED = True
     except Exception as err:
         logger.warning("Table verification notice: %s", err)
