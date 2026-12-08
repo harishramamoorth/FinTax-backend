@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.database import Base, SessionLocal, engine, get_db
 from app import api
-from app.routers import accounting, clients, money_tracking, pipeline
+from app.routers import accounting, client_areas, clients, money_tracking, pipeline
 from app.routers.clients import seed_default_client, seed_default_staff
 from app.auth import get_current_client, security
 
@@ -96,6 +96,7 @@ threading.Thread(target=_check_cloud_ai_on_startup, daemon=True, name="cloud-ai-
 app.include_router(api.router)
 app.include_router(accounting.router)
 app.include_router(clients.router)
+app.include_router(client_areas.router)
 app.include_router(pipeline.router)
 app.include_router(money_tracking.router)
 

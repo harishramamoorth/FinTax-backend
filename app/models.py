@@ -69,6 +69,26 @@ class ClientAccount(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class ClientAreaRecord(Base):
+    __tablename__ = "client_area_records"
+    __table_args__ = (
+        Index("ix_client_area_records_scope", "client_folder", "area", "updated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_folder: Mapped[str] = mapped_column(String(255), index=True)
+    area: Mapped[str] = mapped_column(String(20))
+    record_type: Mapped[str] = mapped_column(String(100))
+    status: Mapped[str] = mapped_column(String(30), default="draft")
+    data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
 class StaffAccount(Base):
     __tablename__ = "staff_accounts"
 
