@@ -6,6 +6,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -31,6 +32,7 @@ from .drive_service import drive
 from .models import DriveFile, ClientAccount
 from .schemas import Category, FileList, FileOut, InitYearIn, InitYearOut
 from app.auth import get_current_client, security, decode_token
+from app.routers.pipeline import require_staff
 
 logger = logging.getLogger("fintax.api")
 router = APIRouter(prefix="/api", tags=["files"])
@@ -690,7 +692,8 @@ def list_files(
     current_client: ClientAccount | None = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
-    seed_default_files(db)
+    if current_client is None:
+        seed_default_files(db)
     sync_folder = current_client.client_folder if current_client else (
         client_folder if client_folder and client_folder.strip().lower() != "all" else None
     )
@@ -920,6 +923,16 @@ def get_file_content(
     except Exception:
         sample_bytes = f"%PDF-1.4\n% FinTax Document: {row.filename}\n% Client: {row.client_folder}\n% Verified Record\n".encode("utf-8")
         return StreamingResponse(io.BytesIO(sample_bytes), media_type=row.mime_type or "application/pdf", headers=headers)
+
+
+@router.get("/files/{file_id}/staff-content")
+def get_staff_file_content(
+    file_id: str,
+    download: bool = False,
+    _staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    return get_file_content(file_id, download, None, None, db)
 
 
 @router.delete("/files/{file_id}", status_code=204)

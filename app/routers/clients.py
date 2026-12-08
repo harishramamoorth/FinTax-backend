@@ -161,15 +161,12 @@ def _to_client_out(account: ClientAccount) -> ClientOut:
 
 @router.get("/clients", response_model=List[ClientOut])
 def get_clients(db: Session = Depends(get_db)):
-    seed_default_client(db)
     clients = db.query(ClientAccount).filter(ClientAccount.is_active == True).order_by(ClientAccount.created_at.desc()).all()
     return [_to_client_out(c) for c in clients]
 
 
 @router.post("/clients", response_model=ClientOut, status_code=status.HTTP_201_CREATED)
 def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    seed_default_client(db)
-
     # 1. Check if username or email already exists
     clean_user = payload.username.strip().lower()
     clean_email = payload.email.strip().lower() if payload.email and payload.email.strip() else None
@@ -236,8 +233,6 @@ def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: 
 
 @router.put("/clients/{client_id}", response_model=ClientOut)
 def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(get_db)):
-    seed_default_client(db)
-
     account = None
     try:
         val_uuid = uuid.UUID(client_id)
@@ -321,8 +316,6 @@ def delete_client(client_id: str, db: Session = Depends(get_db)):
 
 @router.post("/auth/client-login", response_model=ClientLoginOut)
 def client_login(credentials: ClientLoginIn, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    seed_default_client(db)
-
     adv_id = credentials.advisor_id.strip() if credentials.advisor_id else ""
     user_val = credentials.username.strip().lower()
     password = credentials.password.strip()

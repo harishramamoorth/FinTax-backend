@@ -88,14 +88,6 @@ def _ensure_client_and_settings(
             .filter(ClientAccount.client_folder == client_folder)
             .first()
         )
-    if client is None and client_folder in {"07_002_haris", "07_005_fintax"}:
-        from app.routers.clients import seed_default_client
-        seed_default_client(db)
-        client = (
-            db.query(ClientAccount)
-            .filter(ClientAccount.client_folder == client_folder)
-            .first()
-        )
     if client is None or not client.id:
         return None, None
 

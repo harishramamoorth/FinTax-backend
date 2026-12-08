@@ -127,6 +127,24 @@ class ClientAreaRouteTests(unittest.TestCase):
         )
         self.assertEqual(invoice.status_code, 403)
 
+    def test_file_listing_does_not_seed_demo_files_for_clients(self):
+        self.client_account.client_folder = "07_005_fintax"
+        self.db.commit()
+
+        with patch("app.api.seed_default_files") as seed_files:
+            response = self.http.get(
+                "/api/files",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["items"], [])
+            seed_files.assert_not_called()
+
+        with patch("app.api.seed_default_files") as seed_files:
+            response = self.http.get("/api/files")
+            self.assertEqual(response.status_code, 200)
+            seed_files.assert_called_once()
+
     def test_client_can_reply_to_open_query_and_mark_assessment_paid(self):
         query_record = self.http.post(
             "/api/client/areas/post/records",
@@ -186,3 +204,43 @@ class ClientAreaRouteTests(unittest.TestCase):
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json()["status"], "needs_information")
         self.assertEqual(updated.json()["data"]["query_text"], "Please confirm the receipt date.")
+
+    def test_staff_bookkeeping_view_returns_client_bank_and_cash_records_without_full_iban(self):
+        headers = {"Authorization": f"Bearer {self.token}"}
+        bank_account = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bank_account",
+                "status": "submitted",
+                "data": {"bank_name": "Test Bank", "iban": "DE89370400440532013000", "last4": "3000"},
+            },
+        )
+        self.assertEqual(bank_account.status_code, 201)
+        cash_entry = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bookkeeping_submission",
+                "status": "submitted",
+                "data": {"document_group": "cash_entry", "period": "2026-03", "amount": "25.50", "direction": "expense"},
+            },
+        )
+        self.assertEqual(cash_entry.status_code, 201)
+
+        path = f"/api/client/areas/staff/fibu/records?client_folder={self.client_account.client_folder}"
+        forbidden = self.http.get(path, headers=headers)
+        self.assertEqual(forbidden.status_code, 403)
+        forbidden_file = self.http.get("/api/files/missing-file/staff-content", headers=headers)
+        self.assertEqual(forbidden_file.status_code, 403)
+
+        app.dependency_overrides[require_staff] = lambda: {"role": "staff", "username": "reviewer"}
+        response = self.http.get(path)
+        self.assertEqual(response.status_code, 200)
+        records = response.json()["records"]
+        self.assertEqual({record["record_type"] for record in records}, {"bank_account", "bookkeeping_submission"})
+        bank_data = next(record["data"] for record in records if record["record_type"] == "bank_account")
+        self.assertEqual(bank_data["last4"], "3000")
+        self.assertNotIn("iban", bank_data)
+        self.assertEqual(response.json()["client_folder"], self.client_account.client_folder)
+        self.assertEqual(self.http.get("/api/files/missing-file/staff-content").status_code, 404)

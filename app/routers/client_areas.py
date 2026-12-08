@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -131,6 +131,56 @@ def list_client_area_records(
         .all()
     )
     return [_serialize(record) for record in records]
+
+
+@router.get("/staff/{area}/records")
+def list_client_area_records_for_staff(
+    area: str,
+    client_folder: str = Query(..., min_length=1, max_length=255),
+    limit: int = Query(200, ge=1, le=500),
+    _staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    _validate_area(area)
+    if area != "fibu":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Client bookkeeping records not found.")
+
+    query = db.query(ClientAreaRecord).filter(
+        ClientAreaRecord.client_folder == client_folder,
+        ClientAreaRecord.area == area,
+        ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission")),
+    )
+    records = query.order_by(ClientAreaRecord.created_at.desc()).limit(limit).all()
+
+    allowed_data_keys = {
+        "account_id",
+        "amount",
+        "bank_name",
+        "cash_method",
+        "count",
+        "custodian",
+        "direction",
+        "document_group",
+        "drive_path",
+        "file_id",
+        "file_name",
+        "label",
+        "last4",
+        "notes",
+        "period",
+    }
+    results = []
+    for record in records:
+        data = record.data or {}
+        results.append({
+            "id": str(record.id),
+            "record_type": record.record_type,
+            "status": record.status,
+            "data": {key: data[key] for key in allowed_data_keys if key in data},
+            "created_at": record.created_at.isoformat() if record.created_at else "",
+        })
+
+    return {"client_folder": client_folder, "records": results}
 
 
 @router.post("/{area}/records", status_code=status.HTTP_201_CREATED)

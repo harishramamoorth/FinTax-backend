@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.database import Base, SessionLocal, engine, get_db
 from app import api
 from app.routers import accounting, client_areas, clients, money_tracking, pipeline
-from app.routers.clients import seed_default_client, seed_default_staff
+from app.routers.clients import seed_default_staff
 from app.auth import get_current_client, security
 
 _fintax_logger = logging.getLogger("fintax")
@@ -48,7 +48,6 @@ try:
             conn.execute(text("ALTER TABLE drive_files ADD COLUMN IF NOT EXISTS document_type VARCHAR(100);"))
             conn.commit()
     with SessionLocal() as seed_db:
-        seed_default_client(seed_db)
         seed_default_staff(seed_db)
 except Exception as e:
     print(f"Note: Database initialization deferred ({e})")
