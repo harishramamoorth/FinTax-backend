@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -10,8 +11,17 @@ from sqlalchemy.orm import Session
 
 from app.auth import require_current_client
 from app.database import get_db
-from app.models import ClientAccount, ClientAreaRecord, DriveFile
+from app.models import (
+    ClientAccount,
+    ClientAreaRecord,
+    DriveFile,
+    MoneyAccount,
+    MoneyDocument,
+    MoneyStatement,
+    MoneyTransaction,
+)
 from app.routers.pipeline import require_staff
+from app.services.money_tracking_service import normalize_iban, run_reconciliation_checks, to_cents, validate_iban_mod97
 
 router = APIRouter(prefix="/api/client/areas", tags=["client-areas"])
 AREA_KEYS = {"stamm", "inv", "vert", "post", "fibu", "lohn", "term"}
@@ -76,6 +86,19 @@ def _validate_owned_files(db: Session, client: ClientAccount, file_ids: list[str
             row = db.query(DriveFile).filter(DriveFile.drive_file_id == file_id).first()
         if row is None or row.is_deleted or row.client_folder != client.client_folder:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "One or more attached files were not found.")
+
+
+def _get_owned_file(db: Session, client: ClientAccount, file_id: str) -> DriveFile:
+    row = None
+    try:
+        row = db.get(DriveFile, uuid.UUID(file_id))
+    except ValueError:
+        pass
+    if row is None:
+        row = db.query(DriveFile).filter(DriveFile.drive_file_id == file_id).first()
+    if row is None or row.is_deleted or row.client_folder != client.client_folder:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Uploaded file was not found.")
+    return row
 
 
 def _get_scoped_record(
@@ -159,13 +182,16 @@ def list_client_area_records_for_staff(
         "cash_method",
         "count",
         "custodian",
+        "date",
         "direction",
+        "description",
         "document_group",
         "drive_path",
         "file_id",
         "file_name",
         "label",
         "last4",
+        "money_account_id",
         "notes",
         "period",
     }
@@ -202,16 +228,196 @@ def create_client_area_record(
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "file_ids must be an array of file IDs.")
         _validate_owned_files(db, client, file_ids)
     _validate_record_data(request.data)
+    record_data = dict(request.data)
+    if area == "fibu" and record_type == "bank_account":
+        iban = normalize_iban(str(record_data.get("iban") or ""))
+        country = str(record_data.get("country") or iban[:2]).upper()
+        valid, error = validate_iban_mod97(iban, expected_country=country or None)
+        if not valid:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, error)
+        money_account = (
+            db.query(MoneyAccount)
+            .filter(
+                MoneyAccount.client_id == client.client_folder,
+                MoneyAccount.type == "bank",
+                MoneyAccount.iban == iban,
+                MoneyAccount.active.is_(True),
+            )
+            .first()
+        )
+        existing_area_accounts = (
+            db.query(ClientAreaRecord)
+            .filter(
+                ClientAreaRecord.client_folder == client.client_folder,
+                ClientAreaRecord.area == "fibu",
+                ClientAreaRecord.record_type == "bank_account",
+            )
+            .all()
+        )
+        if any(
+            normalize_iban(str((row.data or {}).get("iban") or "")) == iban
+            for row in existing_area_accounts
+        ):
+            raise HTTPException(status.HTTP_409_CONFLICT, "This IBAN is already registered.")
+        if money_account is None:
+            money_account = MoneyAccount(
+                client_id=client.client_folder,
+                type="bank",
+                country=country,
+                bank_name=str(record_data.get("bank_name") or "")[:120],
+                bic=str(record_data.get("bic") or "")[:32],
+                iban=iban,
+                account_no=str(record_data.get("account_no") or "")[:80],
+                currency=str(record_data.get("currency") or client.currency or "EUR")[:8].upper(),
+            )
+            db.add(money_account)
+            db.flush()
+        record_data["money_account_id"] = money_account.id
+
+    money_document = None
+    cash_entry_cents: int | None = None
+    cash_entry_direction = ""
+    cash_entry_month = ""
+    cash_account: MoneyAccount | None = None
+    document_group = str(record_data.get("document_group") or "")
+    if area == "fibu" and record_type == "bookkeeping_submission" and document_group == "cash_entry":
+        cash_entry_month = str(record_data.get("period") or "")
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", cash_entry_month):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash entries need a valid YYYY-MM period.")
+        cash_entry_direction = str(record_data.get("direction") or "").lower()
+        if cash_entry_direction not in {"income", "expense"}:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash entry direction must be income or expense.")
+        cash_entry_cents = abs(to_cents(record_data.get("amount")))
+        if cash_entry_cents <= 0:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash entry amount must be greater than zero.")
+        cash_account = (
+            db.query(MoneyAccount)
+            .filter(
+                MoneyAccount.client_id == client.client_folder,
+                MoneyAccount.type == "cash",
+                MoneyAccount.cash_method == "Client app cash book",
+                MoneyAccount.custodian == "Client app",
+                MoneyAccount.active.is_(True),
+            )
+            .first()
+        )
+        if cash_account is None:
+            cash_account = MoneyAccount(
+                client_id=client.client_folder,
+                type="cash",
+                cash_method="Client app cash book",
+                custodian="Client app",
+                currency=(client.currency or "EUR").upper(),
+            )
+            db.add(cash_account)
+            db.flush()
+        record_data["money_account_id"] = cash_account.id
+
+    if area == "fibu" and record_type == "bookkeeping_submission" and document_group in {
+        "receipt",
+        "cash_receipt",
+        "z_report",
+        "cash_book_page",
+    }:
+        file_id = str(record_data.get("file_id") or "")
+        if file_id:
+            drive_file = _get_owned_file(db, client, file_id)
+            drive_file_id = str(drive_file.id)
+            money_document = (
+                db.query(MoneyDocument)
+                .filter(
+                    MoneyDocument.client_id == client.client_folder,
+                    MoneyDocument.drive_file_id == drive_file_id,
+                )
+                .first()
+            )
+            if money_document is None:
+                period = str(record_data.get("period") or "")
+                doc_type_map = {
+                    "cash_receipt": "Cash receipt",
+                    "z_report": "Z-Report",
+                    "cash_book_page": "Paper cash book",
+                    "receipt": "Receipt",
+                }
+                money_document = MoneyDocument(
+                    client_id=client.client_folder,
+                    drive_file_id=drive_file_id,
+                    filename=drive_file.filename,
+                    document_type=doc_type_map.get(document_group, "Receipt"),
+                    month=period,
+                    currency=(client.currency or "EUR").upper(),
+                    file_url=f"/api/files/{drive_file_id}/content",
+                )
+                db.add(money_document)
+
     record = ClientAreaRecord(
         client_folder=client.client_folder,
         area=area,
         record_type=record_type,
         status=request.status,
-        data=request.data,
+        data=record_data,
     )
     db.add(record)
+    if cash_entry_cents is not None and cash_account is not None:
+        db.flush()
+        statement = (
+            db.query(MoneyStatement)
+            .filter(
+                MoneyStatement.client_id == client.client_folder,
+                MoneyStatement.account_id == cash_account.id,
+                MoneyStatement.month == cash_entry_month,
+            )
+            .first()
+        )
+        if statement is None:
+            statement = MoneyStatement(
+                client_id=client.client_folder,
+                account_id=cash_account.id,
+                type="cash",
+                cash_method="Client app cash book",
+                custodian="Client app",
+                country="",
+                currency=(client.currency or "EUR").upper(),
+                month=cash_entry_month,
+                opening_balance_cents=0,
+                closing_balance_cents=0,
+                total_in_cents=0,
+                total_out_cents=0,
+                balance_status="pending",
+                source="manual",
+                filename=f"Client cash entries - {cash_entry_month}",
+                status="Received",
+            )
+            db.add(statement)
+            db.flush()
+        entry_date = str(record_data.get("date") or "")
+        try:
+            datetime.strptime(entry_date, "%Y-%m-%d")
+        except ValueError:
+            entry_date = record.created_at.date().isoformat() if record.created_at else ""
+        db.add(
+            MoneyTransaction(
+                statement_id=statement.id,
+                client_id=client.client_folder,
+                date=entry_date,
+                description=str(record_data.get("description") or record_data.get("notes") or "Cash entry")[:500],
+                amount_in_cents=cash_entry_cents if cash_entry_direction == "income" else 0,
+                amount_out_cents=cash_entry_cents if cash_entry_direction == "expense" else 0,
+                currency=statement.currency,
+                note=f"Client cash entry {record.id}",
+            )
+        )
+        db.flush()
+        transactions = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == statement.id).all()
+        statement.total_in_cents = sum(item.amount_in_cents for item in transactions)
+        statement.total_out_cents = sum(item.amount_out_cents for item in transactions)
+        statement.closing_balance_cents = statement.total_in_cents - statement.total_out_cents
     db.commit()
     db.refresh(record)
+    if money_document is not None:
+        run_reconciliation_checks(db, client.client_folder, month=money_document.month or None)
+    if cash_entry_cents is not None:
+        run_reconciliation_checks(db, client.client_folder, month=cash_entry_month)
     return _serialize(record)
 
 

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 import sys
+import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -14,15 +17,36 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.database import Base, get_db  # noqa: E402
+from app.auth import create_staff_token  # noqa: E402
+from app.config import settings  # noqa: E402
+from app.models import StaffAccount  # noqa: E402
 from main import app  # noqa: E402
 
 
 @pytest.fixture()
 def client(tmp_path):
+    jwt_secret_patch = patch.object(
+        settings, "jwt_secret", SecretStr("test-only-money-tracking-secret-with-48-characters")
+    )
+    jwt_secret_patch.start()
     db_file = tmp_path / "test_money_v2.db"
     engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
     TestingSession = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     Base.metadata.create_all(bind=engine)
+    db = TestingSession()
+    staff = StaffAccount(
+        id=uuid.uuid4(),
+        username=f"money-admin-{uuid.uuid4().hex[:8]}",
+        email=f"money-{uuid.uuid4().hex[:8]}@example.test",
+        display_name="Money Admin",
+        password_hash="test-hash",
+        role="admin",
+        is_active=True,
+    )
+    db.add(staff)
+    db.commit()
+    staff_token = create_staff_token(staff)
+    db.close()
 
     def _override_db():
         db = TestingSession()
@@ -33,8 +57,10 @@ def client(tmp_path):
 
     app.dependency_overrides[get_db] = _override_db
     with TestClient(app) as tc:
+        tc.headers.update({"Authorization": f"Bearer {staff_token}"})
         yield tc
     app.dependency_overrides.clear()
+    jwt_secret_patch.stop()
 
 
 def test_de_iban_20_chars_shows_exact_error_and_blocks(client: TestClient):
@@ -57,6 +83,14 @@ def test_de_iban_20_chars_shows_exact_error_and_blocks(client: TestClient):
     )
     assert resp.status_code == 422
     assert "DE IBAN must be 22 characters, you entered 20." in resp.json()["detail"]
+
+
+def test_admin_money_endpoints_ignore_role_header_without_staff_token(client: TestClient):
+    response = client.get(
+        "/api/money/admin/clients",
+        headers={"Authorization": "Bearer invalid-token", "x-user-role": "admin"},
+    )
+    assert response.status_code == 403
 
 
 def test_duplicate_upload_triggers_warning_and_manual_fallback_works(client: TestClient):

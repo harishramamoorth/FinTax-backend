@@ -23,6 +23,17 @@ _fintax_logger.propagate = False
 
 app = FastAPI(title="Drive Document API")
 
+@app.middleware("http")
+async def add_security_and_cache_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "private, no-store")
+    return response
+
 # CORS configuration supporting localhost, 127.0.0.1 on any port with credentials
 app.add_middleware(
     CORSMiddleware,

@@ -786,6 +786,9 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
     for acct_key, slist in by_account.items():
         for i in range(len(slist) - 1):
             prev_s, next_s = slist[i], slist[i + 1]
+            # App cash-entry rollups have no reported opening balance.
+            if prev_s.cash_method == "Client app cash book" or next_s.cash_method == "Client app cash book":
+                continue
             diff_cents = int(next_s.opening_balance_cents) - int(prev_s.closing_balance_cents)
             if diff_cents != 0 and (not month or next_s.month == month or prev_s.month == month):
                 label = next_s.iban or next_s.bank_name or next_s.cash_method or acct_key

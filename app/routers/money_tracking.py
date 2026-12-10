@@ -3,6 +3,10 @@ FastAPI router for FinTax Money Tracking (Client 3-Step Upload + Admin Master-De
 """
 
 from __future__ import annotations
+from collections import defaultdict
+from decimal import Decimal, InvalidOperation
+from sqlalchemy import and_, func
+import textwrap
 
 import io
 import json
@@ -12,15 +16,17 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Security, UploadFile
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.auth import get_current_client
+from app.auth import decode_token, get_current_client, security
 from app.database import get_db
 from app.models import (
     ClientAccount,
+    ClientAreaRecord,
     DriveFile,
     MoneyAccount,
     MoneyAlert,
@@ -43,32 +49,217 @@ from app.services.money_tracking_service import (
     to_cents,
     validate_iban_mod97,
 )
+from app.routers.pipeline import require_staff
 
 router = APIRouter(prefix="/api/money", tags=["money-tracking"])
+
+def _safe_client_id(value: str) -> str:
+    """Staff may pass any client_id; it is used in file paths, so block traversal."""
+    cid = (value or "").strip()
+    if not cid:
+        raise HTTPException(400, "client_id is required.")
+    if "\x00" in cid or "/" in cid or "\\" in cid or ".." in cid:
+        raise HTTPException(400, "Invalid client_id.")
+    return cid
+
+
+def _actor_name(staff: dict[str, Any], fallback: str = "Admin") -> str:
+    """Audit entries must name the logged-in staff member, not whatever the browser sent."""
+    for key in ("name", "full_name", "email", "username", "sub"):
+        value = staff.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:120]
+    return fallback
+
+
+def _cents(value: str, field: str) -> int:
+    try:
+        return abs(to_cents(value))
+    except (ValueError, TypeError, ArithmeticError):
+        raise HTTPException(422, f"Invalid amount for {field}.")
+
+
+def _read_upload(file: UploadFile) -> bytes:
+    """Read at most MAX_UPLOAD_BYTES (+1 to detect overflow) instead of the whole body."""
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if not data:
+        raise HTTPException(400, "Uploaded file is empty.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"File is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    return data
+
+
+def _discard_upload(db: Session, file_uuid: Any, local_path: str) -> None:
+    """Undo the DriveFile row + disk file when statement creation fails (no orphans)."""
+    db.rollback()
+    db.query(DriveFile).filter(DriveFile.id == file_uuid).delete(synchronize_session=False)
+    db.commit()
+    try:
+        os.remove(local_path)
+    except OSError:
+        pass
+
+
+def _safe_filename(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value)[:80] or "client"
+
+
+def register_money_document_body(payload, scoped_client: str, db: Session):
+    """Body of register_money_document after `scoped_client = _resolve_client_scope(...)`."""
+    if payload.drive_file_id:
+        existing = (
+            db.query(MoneyDocument)
+            .filter(MoneyDocument.client_id == scoped_client, MoneyDocument.drive_file_id == payload.drive_file_id)
+            .first()
+        )
+        if existing:
+            return {
+                "id": existing.id, "client_id": existing.client_id, "filename": existing.filename,
+                "amount": from_cents(existing.amount_cents), "date": existing.date, "vendor": existing.vendor,
+            }
+    doc = MoneyDocument(
+        client_id=scoped_client,
+        drive_file_id=payload.drive_file_id,
+        filename=payload.filename,
+        document_type=payload.document_type,
+        vendor=payload.vendor,
+        date=payload.date,
+        amount_cents=_cents(payload.amount, "amount"),
+        currency=payload.currency.upper(),
+        month=payload.month or (payload.date[:7] if len(payload.date) >= 7 else ""),
+        file_url=payload.file_url,
+    )
+    db.add(doc)
+    db.commit()
+    run_reconciliation_checks(db, scoped_client, month=doc.month or None)
+    return {
+        "id": doc.id, "client_id": doc.client_id, "filename": doc.filename,
+        "amount": from_cents(doc.amount_cents), "date": doc.date, "vendor": doc.vendor,
+    }
+
+
+def _outstanding_lines(txs: list[Any], limit: int, total: int) -> str:
+    lines = [
+        f"{t.date} · {t.description[:60]} ({from_cents(int(t.amount_out_cents) - int(t.explained_amount_cents))} missing)"
+        for t in txs[:limit]
+    ]
+    more = f" (+{total - len(lines)} more)" if total > len(lines) else ""
+    return "; ".join(lines) + more
+
+
+def _num(value: Any) -> Any:
+    """'1234.50' (string from from_cents) -> 1234.5 so Excel can sum it."""
+    try:
+        return float(Decimal(str(value)))
+    except (InvalidOperation, ValueError):
+        return value
+
+
+def _add_sheet_rows(ws, header: list[str], rows: list[list[Any]], money_cols: frozenset[int] = frozenset()) -> None:
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
+    ws.append(header)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    for row in rows:
+        ws.append([_num(v) if i in money_cols else v for i, v in enumerate(row)])
+        for cell in ws[ws.max_row]:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.data_type = "s"  # never let bank text run as an Excel formula
+            elif (cell.column - 1) in money_cols and isinstance(cell.value, (int, float)):
+                cell.number_format = "#,##0.00"
+    ws.freeze_panes = "A2"
+    if rows:
+        ws.auto_filter.ref = ws.dimensions
+    for idx, col in enumerate(ws.columns, start=1):
+        longest = max((len(str(c.value)) for c in col if c.value is not None), default=8)
+        ws.column_dimensions[get_column_letter(idx)].width = min(max(10, longest + 2), 60)
+
+
+def _build_pdf(lines: list[str]) -> bytes:
+    """Minimal multi-page PDF: wraps long lines, paginates, keeps ä ö ü ß € (WinAnsi)."""
+    page_w, page_h, margin, size, leading = 612, 792, 40, 9, 12
+    wrapped: list[str] = []
+    for ln in lines:
+        wrapped.extend(textwrap.wrap(ln, 92, break_long_words=True, replace_whitespace=False) or [""])
+    per_page = (page_h - 2 * margin) // leading
+    pages = [wrapped[i:i + per_page] for i in range(0, len(wrapped), per_page)] or [[]]
+
+    def esc(text: str) -> bytes:
+        text = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return text.encode("cp1252", errors="replace")
+
+    objects: list[bytes] = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
+    kids: list[str] = []
+    for n, page_lines in enumerate(pages, start=1):
+        page_id = 4 + 2 * (n - 1)
+        content_id = page_id + 1
+        kids.append(f"{page_id} 0 R")
+        body = [f"BT /F1 {size} Tf {leading} TL {margin} {page_h - margin} Td".encode()]
+        for ln in page_lines:
+            body.append(b"(" + esc(ln) + b") Tj T*")
+        body.append(b"ET")
+        body.append(f"BT /F1 8 Tf {margin} 20 Td (Page {n} / {len(pages)}) Tj ET".encode())
+        stream = b"\n".join(body)
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] /Contents {content_id} 0 R "
+            f"/Resources << /Font << /F1 3 0 R >> >> >>".encode()
+        )
+        objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream")
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(pages)} >>".encode()
+
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for i, obj in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(pdf)
+    pdf += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        pdf += f"{off:010d} 00000 n \n".encode()
+    pdf += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(pdf)
+
+
 
 
 def _resolve_client_scope(
     requested_client_id: str,
     current_client: ClientAccount | None,
-    x_user_role: str | None,
+    staff: dict[str, Any] | None,
 ) -> str:
-    """Enforce row-level access: clients see only their own data; admin sees any requested client."""
-    role = (x_user_role or "").strip().lower()
-    if current_client is not None and role not in ("admin", "staff"):
+    """Clients are restricted to their own folder; authenticated staff may select a client."""
+    if current_client is not None:
         return current_client.client_folder
+    if staff is None:
+        raise HTTPException(401, "Authentication is required.")
     if not requested_client_id:
         raise HTTPException(400, "client_id is required.")
     return requested_client_id
+
+
+def _optional_staff(
+    credentials: HTTPAuthorizationCredentials | None = Security(security),
+    db: Session = Depends(get_db),
+) -> dict[str, Any] | None:
+    if not credentials or not credentials.credentials:
+        return None
+    claims = decode_token(credentials.credentials)
+    if not claims or claims.get("role") == "client":
+        return None
+    return require_staff(credentials, db)
 
 
 @router.get("/saved-accounts")
 def get_saved_accounts(
     client_id: str = Query(...),
     current_client: ClientAccount | None = Depends(get_current_client),
-    x_user_role: str | None = Header(None, alias="x-user-role"),
+    staff: dict[str, Any] | None = Depends(_optional_staff),
     db: Session = Depends(get_db),
 ):
-    scoped_client = _resolve_client_scope(client_id, current_client, x_user_role)
+    scoped_client = _resolve_client_scope(client_id, current_client, staff)
     accts = (
         db.query(MoneyAccount)
         .filter(MoneyAccount.client_id == scoped_client, MoneyAccount.active.is_(True))
@@ -137,11 +328,11 @@ def preview_statement_extraction(
     period_from: str = Form(""),
     period_to: str = Form(""),
     current_client: ClientAccount | None = Depends(get_current_client),
-    x_user_role: str | None = Header(None, alias="x-user-role"),
+    staff: dict[str, Any] | None = Depends(_optional_staff),
     db: Session = Depends(get_db),
 ):
     """Step 2 -> Step 3: Check duplicates by hash & IBAN+period, and extract preview rows."""
-    scoped_client = _resolve_client_scope(client_id, current_client, x_user_role)
+    scoped_client = _resolve_client_scope(client_id, current_client, staff)
     filename = os.path.basename(file.filename or "statement.pdf")
     file_bytes = file.file.read()
     if not file_bytes:
@@ -203,10 +394,10 @@ def upload_statement(
     manual_transactions_json: str = Form(""),
     replace_existing: str = Form("false"),
     current_client: ClientAccount | None = Depends(get_current_client),
-    x_user_role: str | None = Header(None, alias="x-user-role"),
+    staff: dict[str, Any] | None = Depends(_optional_staff),
     db: Session = Depends(get_db),
 ):
-    scoped_client = _resolve_client_scope(client_id, current_client, x_user_role)
+    scoped_client = _resolve_client_scope(client_id, current_client, staff)
     stype = (type or "bank").strip().lower()
     if stype not in ("bank", "cash"):
         raise HTTPException(422, "Statement type must be 'bank' or 'cash'.")
@@ -309,6 +500,48 @@ def upload_statement(
             raise HTTPException(409, msg.split(":", 2)[-1])
         raise HTTPException(422, msg)
 
+    statement = db.query(MoneyStatement).filter(MoneyStatement.id == result["id"]).first()
+    if statement is not None and db.query(ClientAccount).filter(
+        ClientAccount.client_folder == scoped_client
+    ).first():
+        account_record_id = ""
+        if stype == "bank":
+            account_records = (
+                db.query(ClientAreaRecord)
+                .filter(
+                    ClientAreaRecord.client_folder == scoped_client,
+                    ClientAreaRecord.area == "fibu",
+                    ClientAreaRecord.record_type == "bank_account",
+                )
+                .all()
+            )
+            account_record = next(
+                (
+                    row for row in account_records
+                    if (row.data or {}).get("money_account_id") == statement.account_id
+                ),
+                None,
+            )
+            if account_record:
+                account_record_id = str(account_record.id)
+        db.add(
+            ClientAreaRecord(
+                client_folder=scoped_client,
+                area="fibu",
+                record_type="bookkeeping_submission",
+                status="submitted",
+                data={
+                    "period": month,
+                    "account_id": account_record_id,
+                    "document_group": "bank_statement" if stype == "bank" else "cash_statement",
+                    "file_id": file_uuid_str,
+                    "file_name": filename,
+                    "drive_path": f"FiBu/{'Bank' if stype == 'bank' else 'Kasse'}/{month}/",
+                },
+            )
+        )
+        db.commit()
+
     return {"statement": result}
 
 
@@ -329,10 +562,10 @@ class RegisterDocumentIn(BaseModel):
 def register_money_document(
     payload: RegisterDocumentIn,
     current_client: ClientAccount | None = Depends(get_current_client),
-    x_user_role: str | None = Header(None, alias="x-user-role"),
+    staff: dict[str, Any] | None = Depends(_optional_staff),
     db: Session = Depends(get_db),
 ):
-    scoped_client = _resolve_client_scope(payload.client_id, current_client, x_user_role)
+    scoped_client = _resolve_client_scope(payload.client_id, current_client, staff)
     doc = MoneyDocument(
         client_id=scoped_client,
         drive_file_id=payload.drive_file_id,
@@ -364,10 +597,10 @@ def get_client_money_summary(
     client_id: str = Query(...),
     month: str | None = Query(None),
     current_client: ClientAccount | None = Depends(get_current_client),
-    x_user_role: str | None = Header(None, alias="x-user-role"),
+    staff: dict[str, Any] | None = Depends(_optional_staff),
     db: Session = Depends(get_db),
 ):
-    scoped_client = _resolve_client_scope(client_id, current_client, x_user_role)
+    scoped_client = _resolve_client_scope(client_id, current_client, staff)
     stmt_q = db.query(MoneyStatement).filter(MoneyStatement.client_id == scoped_client)
     alert_q = db.query(MoneyAlert).filter(MoneyAlert.client_id == scoped_client, MoneyAlert.resolved.is_(False))
     tx_q = db.query(MoneyTransaction).filter(
@@ -433,41 +666,58 @@ def get_client_money_summary(
     }
 
 
-@router.get("/admin/clients")
+@router.get("/admin/clients", dependencies=[Depends(require_staff)])
 def list_admin_money_clients(
     month: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
     """Client-wise health summary (5 states) for Admin Money Tracking master table."""
-    clients = db.query(ClientAccount).all()
-    known_folders = {c.client_folder: c.company_name for c in clients}
-    for s in db.query(MoneyStatement.client_id).distinct().all():
-        if s[0] not in known_folders:
-            known_folders[s[0]] = s[0]
+    month_filter = month if month and month != "all" else None
+
+    folders: dict[str, str] = {c.client_folder: c.company_name for c in db.query(ClientAccount).all()}
+    for (cid,) in db.query(MoneyStatement.client_id).distinct().all():
+        folders.setdefault(cid, cid)
+
+    accounts: dict[str, list[Any]] = defaultdict(list)
+    for a in db.query(MoneyAccount).filter(MoneyAccount.active.is_(True)).all():
+        accounts[a.client_id].append(a)
+
+    statements: dict[str, list[Any]] = defaultdict(list)  # all months, newest first
+    for s in db.query(MoneyStatement).order_by(MoneyStatement.created_at.desc()).all():
+        statements[s.client_id].append(s)
+
+    tx_q = db.query(MoneyTransaction)
+    alert_q = db.query(MoneyAlert).filter(MoneyAlert.resolved.is_(False))
+    if month_filter:
+        tx_q = tx_q.join(
+            MoneyStatement,
+            and_(
+                MoneyTransaction.statement_id == MoneyStatement.id,
+                MoneyStatement.client_id == MoneyTransaction.client_id,
+            ),
+        ).filter(MoneyStatement.month == month_filter)
+        alert_q = alert_q.filter(MoneyAlert.month == month_filter)
+    transactions: dict[str, list[Any]] = defaultdict(list)
+    for t in tx_q.all():
+        transactions[t.client_id].append(t)
+    alerts: dict[str, list[Any]] = defaultdict(list)
+    for al in alert_q.all():
+        alerts[al.client_id].append(al)
 
     result: list[dict[str, Any]] = []
-    for folder, company_name in sorted(known_folders.items()):
-        accts = db.query(MoneyAccount).filter(MoneyAccount.client_id == folder, MoneyAccount.active.is_(True)).all()
-        all_stmts = db.query(MoneyStatement).filter(MoneyStatement.client_id == folder).order_by(MoneyStatement.created_at.desc()).all()
-        stmts = [s for s in all_stmts if not month or month == "all" or s.month == month]
-        stmt_ids = [s.id for s in stmts]
-
-        tx_q = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == folder)
-        if month and month != "all":
-            tx_q = tx_q.filter(MoneyTransaction.statement_id.in_(stmt_ids)) if stmt_ids else tx_q.filter(MoneyTransaction.id == "__none__")
-        txs = tx_q.all()
-
-        alert_q = db.query(MoneyAlert).filter(MoneyAlert.client_id == folder, MoneyAlert.resolved.is_(False))
-        if month and month != "all":
-            alert_q = alert_q.filter(MoneyAlert.month == month)
-        open_alerts = alert_q.all()
+    for folder, company_name in sorted(folders.items()):
+        accts = accounts.get(folder, [])
+        all_stmts = statements.get(folder, [])
+        stmts = [s for s in all_stmts if not month_filter or s.month == month_filter]
+        txs = transactions.get(folder, [])
+        open_alerts = alerts.get(folder, [])
 
         health = compute_client_health(
             statements=stmts,
             transactions=txs,
             alerts=open_alerts,
             saved_accounts_count=len(accts),
-            month_statements_count=len(stmts) if (month and month != "all") else None,
+            month_statements_count=len(stmts) if month_filter else None,
         )
 
         total_in = sum(int(t.amount_in_cents) for t in txs)
@@ -496,13 +746,13 @@ def list_admin_money_clients(
             "last_upload_at": last_upload,
         })
 
-    # Sort critical and high-alert clients to top
     priority = {"critical": 0, "needs_attention": 1, "waiting": 2, "no_data": 3, "healthy": 4}
     result.sort(key=lambda r: (priority.get(r["health"], 5), -r["open_alerts"], -r["unexplained_cents"]))
     return {"clients": result}
 
 
-@router.get("/admin/client/{client_id}")
+
+@router.get("/admin/client/{client_id}", dependencies=[Depends(require_staff)])
 def get_admin_client_money_detail(
     client_id: str,
     month: str | None = Query(None),
@@ -715,10 +965,12 @@ class ExplainTxIn(BaseModel):
     actor_name: str = "Admin"
 
 
+
 @router.post("/admin/transactions/{tx_id}/explain")
 def mark_transaction_explained(
     tx_id: str,
     payload: ExplainTxIn,
+    staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
     if not payload.note.strip():
@@ -735,7 +987,7 @@ def mark_transaction_explained(
     db.add(MoneyAuditLog(
         client_id=tx.client_id,
         actor_role="admin",
-        actor_name=payload.actor_name,
+        actor_name=_actor_name(staff, payload.actor_name),
         action="mark_explained",
         target_type="transaction",
         target_id=tx.id,
@@ -750,6 +1002,7 @@ def mark_transaction_explained(
     return {"ok": True, "transaction_id": tx.id, "status": tx.status}
 
 
+
 class EditTxIn(BaseModel):
     date: str | None = None
     description: str | None = None
@@ -758,10 +1011,12 @@ class EditTxIn(BaseModel):
     actor_name: str = "Admin"
 
 
+
 @router.patch("/admin/transactions/{tx_id}")
 def edit_transaction_row(
     tx_id: str,
     payload: EditTxIn,
+    staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
     tx = db.get(MoneyTransaction, tx_id)
@@ -773,14 +1028,19 @@ def edit_transaction_row(
         "amount_in": from_cents(tx.amount_in_cents),
         "amount_out": from_cents(tx.amount_out_cents),
     }
+
+    new_in = _cents(payload.amount_in, "money in") if payload.amount_in is not None else int(tx.amount_in_cents)
+    new_out = _cents(payload.amount_out, "money out") if payload.amount_out is not None else int(tx.amount_out_cents)
+    amounts_changed = new_in != int(tx.amount_in_cents) or new_out != int(tx.amount_out_cents)
+    if amounts_changed and new_in > 0 and new_out > 0:
+        raise HTTPException(422, "A row cannot have both money in and money out.")
+
     if payload.date is not None:
         tx.date = payload.date.strip()[:20]
     if payload.description is not None:
         tx.description = payload.description.strip()[:480]
-    if payload.amount_in is not None:
-        tx.amount_in_cents = abs(to_cents(payload.amount_in))
-    if payload.amount_out is not None:
-        tx.amount_out_cents = abs(to_cents(payload.amount_out))
+    tx.amount_in_cents = new_in
+    tx.amount_out_cents = new_out
 
     after = {
         "date": tx.date,
@@ -788,10 +1048,13 @@ def edit_transaction_row(
         "amount_in": from_cents(tx.amount_in_cents),
         "amount_out": from_cents(tx.amount_out_cents),
     }
+    if after == before:  # nothing changed: no audit noise, no reconciliation run
+        return {"ok": True, "changed": False}
+
     db.add(MoneyAuditLog(
         client_id=tx.client_id,
         actor_role="admin",
-        actor_name=payload.actor_name,
+        actor_name=_actor_name(staff, payload.actor_name),
         action="edit_transaction",
         target_type="transaction",
         target_id=tx.id,
@@ -799,11 +1062,25 @@ def edit_transaction_row(
         before=before,
         after=after,
     ))
+    stmt = db.get(MoneyStatement, tx.statement_id)
+    if stmt is not None:
+        stmt_txs = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == stmt.id).all()
+        stmt.total_in_cents = sum(int(t.amount_in_cents) for t in stmt_txs)
+        stmt.total_out_cents = sum(int(t.amount_out_cents) for t in stmt_txs)
+        if stmt_txs:
+            expected_closing = int(stmt.opening_balance_cents) + stmt.total_in_cents - stmt.total_out_cents
+            stmt.balance_diff_cents = int(stmt.closing_balance_cents) - expected_closing
+            stmt.balance_status = "verified" if stmt.balance_diff_cents == 0 else "mismatch"
+            stmt.status = (
+                "Needs attention"
+                if (stmt.balance_status == "mismatch" or stmt.iban_mismatch or bool((stmt.client_note or "").strip()))
+                else "Verified"
+            )
     db.commit()
 
-    stmt = db.get(MoneyStatement, tx.statement_id)
     run_reconciliation_checks(db, tx.client_id, month=stmt.month if stmt else None)
-    return {"ok": True}
+    return {"ok": True, "changed": True}
+
 
 
 class ManualMatchIn(BaseModel):
@@ -812,10 +1089,12 @@ class ManualMatchIn(BaseModel):
     actor_name: str = "Admin"
 
 
+
 @router.post("/admin/transactions/{tx_id}/match")
 def manual_match_transaction(
     tx_id: str,
     payload: ManualMatchIn,
+    staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
     tx = db.get(MoneyTransaction, tx_id)
@@ -825,24 +1104,48 @@ def manual_match_transaction(
     if tx.client_id != doc.client_id:
         raise HTTPException(403, "Cannot match documents across different clients.")
 
-    amt_cents = to_cents(payload.matched_amount) if payload.matched_amount else min(int(tx.amount_out_cents), int(doc.amount_cents))
+    amt_cents = _cents(payload.matched_amount, "matched amount") if payload.matched_amount else min(int(tx.amount_out_cents), int(doc.amount_cents))
     if amt_cents <= 0:
         amt_cents = int(tx.amount_out_cents) or int(doc.amount_cents)
 
-    db.add(MoneyMatch(
-        transaction_id=tx.id,
-        document_id=doc.id,
-        client_id=tx.client_id,
-        matched_amount_cents=amt_cents,
-        match_type="manual",
-        status="confirmed",
-        score=100,
-        matched_by="admin",
-    ))
+    existing = (
+        db.query(MoneyMatch)
+        .filter(MoneyMatch.transaction_id == tx.id, MoneyMatch.document_id == doc.id)
+        .first()
+    )
+    if existing is not None and existing.status == "confirmed":
+        raise HTTPException(409, "This document is already linked to this transaction.")
+
+    already_used = (
+        db.query(func.coalesce(func.sum(MoneyMatch.matched_amount_cents), 0))
+        .filter(MoneyMatch.document_id == doc.id, MoneyMatch.status == "confirmed")
+        .scalar()
+    )
+    remaining = int(doc.amount_cents) - int(already_used or 0)
+    if amt_cents > remaining:
+        raise HTTPException(422, f"This document only has {from_cents(max(0, remaining))} left to allocate.")
+
+    if existing is not None:  # promote a suggested/rejected row instead of adding a duplicate
+        existing.matched_amount_cents = amt_cents
+        existing.match_type = "manual"
+        existing.status = "confirmed"
+        existing.score = 100
+        existing.matched_by = "admin"
+    else:
+        db.add(MoneyMatch(
+            transaction_id=tx.id,
+            document_id=doc.id,
+            client_id=tx.client_id,
+            matched_amount_cents=amt_cents,
+            match_type="manual",
+            status="confirmed",
+            score=100,
+            matched_by="admin",
+        ))
     db.add(MoneyAuditLog(
         client_id=tx.client_id,
         actor_role="admin",
-        actor_name=payload.actor_name,
+        actor_name=_actor_name(staff, payload.actor_name),
         action="manual_match",
         target_type="transaction",
         target_id=tx.id,
@@ -855,15 +1158,18 @@ def manual_match_transaction(
     return {"ok": True}
 
 
+
 class MatchDecisionIn(BaseModel):
     decision: str  # confirm | reject
     actor_name: str = "Admin"
+
 
 
 @router.post("/admin/matches/{match_id}/decide")
 def decide_suggested_match(
     match_id: str,
     payload: MatchDecisionIn,
+    staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
     m = db.get(MoneyMatch, match_id)
@@ -872,13 +1178,15 @@ def decide_suggested_match(
     dec = payload.decision.strip().lower()
     if dec not in ("confirm", "reject"):
         raise HTTPException(400, "Decision must be 'confirm' or 'reject'.")
+    if m.status != "suggested":
+        raise HTTPException(409, f"This match is already {m.status}.")
     before = {"status": m.status}
     m.status = "confirmed" if dec == "confirm" else "rejected"
     m.matched_by = "admin"
     db.add(MoneyAuditLog(
         client_id=m.client_id,
         actor_role="admin",
-        actor_name=payload.actor_name,
+        actor_name=_actor_name(staff, payload.actor_name),
         action=f"suggested_match_{dec}",
         target_type="match",
         target_id=m.id,
@@ -893,40 +1201,60 @@ def decide_suggested_match(
     return {"ok": True, "status": m.status}
 
 
+
 class RequestDocIn(BaseModel):
     actor_name: str = "Admin"
     note: str = ""
+
 
 
 @router.post("/admin/alerts/{alert_id}/request-document")
 def request_missing_document(
     alert_id: str,
     payload: RequestDocIn,
+    staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
     alert = db.get(MoneyAlert, alert_id)
     if not alert:
         raise HTTPException(404, "Alert not found.")
 
-    unmatched = db.query(MoneyTransaction).filter(
-        MoneyTransaction.client_id == alert.client_id,
-        MoneyTransaction.amount_out_cents > 0,
-        MoneyTransaction.status.in_(["unmatched", "partial"]),
-    ).all()
-    tx_lines = [f"{t.date} · {t.description[:60]} ({from_cents(t.amount_out_cents - t.explained_amount_cents)} missing)" for t in unmatched[:10]]
-    msg = payload.note.strip() or ("Please upload receipts for: " + "; ".join(tx_lines) if tx_lines else alert.message)
+    count = 0
+    if alert.type in STATEMENT_ALERT_TYPES:
+        # the button says "Request corrected statement", so do not ask for receipts
+        msg = payload.note.strip() or f"Please upload a corrected statement. {alert.message}"
+    else:
+        q = db.query(MoneyTransaction).filter(
+            MoneyTransaction.client_id == alert.client_id,
+            MoneyTransaction.amount_out_cents > 0,
+            MoneyTransaction.status.in_(["unmatched", "partial"]),
+        )
+        if alert.transaction_id:
+            q = q.filter(MoneyTransaction.id == alert.transaction_id)
+        elif alert.statement_id:
+            q = q.filter(MoneyTransaction.statement_id == alert.statement_id)
+        elif alert.month:
+            q = q.join(MoneyStatement, MoneyTransaction.statement_id == MoneyStatement.id).filter(
+                MoneyStatement.month == alert.month
+            )
+        count = q.count()
+        rows = q.order_by(MoneyTransaction.date.desc()).limit(10).all()
+        msg = payload.note.strip() or (
+            "Please upload receipts for: " + _outstanding_lines(rows, 10, count) if rows else alert.message
+        )
 
     db.add(MoneyAuditLog(
         client_id=alert.client_id,
         actor_role="admin",
-        actor_name=payload.actor_name,
+        actor_name=_actor_name(staff, payload.actor_name),
         action="request_missing_document",
         target_type="alert",
         target_id=alert.id,
         note=msg[:490],
     ))
     db.commit()
-    return {"ok": True, "message_sent": msg, "transactions_count": len(unmatched)}
+    return {"ok": True, "message_sent": msg, "transactions_count": count}
+
 
 
 class BulkRequestIn(BaseModel):
@@ -936,33 +1264,43 @@ class BulkRequestIn(BaseModel):
     note: str = ""
 
 
+
 @router.post("/admin/transactions/bulk-request")
 def bulk_request_missing_documents(
     payload: BulkRequestIn,
+    staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
+    ids = list(dict.fromkeys(payload.transaction_ids))[:500]  # de-duplicate, cap
     txs = db.query(MoneyTransaction).filter(
         MoneyTransaction.client_id == payload.client_id,
-        MoneyTransaction.id.in_(payload.transaction_ids),
+        MoneyTransaction.id.in_(ids),
     ).all()
     if not txs:
         raise HTTPException(404, "No matching transactions selected.")
-    lines = [f"{t.date} · {t.description[:50]} ({from_cents(max(0, t.amount_out_cents - t.explained_amount_cents))})" for t in txs]
-    msg = payload.note.strip() or ("Missing documents requested for: " + "; ".join(lines))
+    outstanding = [t for t in txs if int(t.amount_out_cents) - int(t.explained_amount_cents) > 0]
+    if not outstanding:
+        raise HTTPException(409, "All selected transactions already have receipts or explanations.")
+    outstanding.sort(key=lambda t: t.date, reverse=True)
+
+    msg = payload.note.strip() or (
+        "Missing documents requested for: " + _outstanding_lines(outstanding, 10, len(outstanding))
+    )
     db.add(MoneyAuditLog(
         client_id=payload.client_id,
         actor_role="admin",
-        actor_name=payload.actor_name,
+        actor_name=_actor_name(staff, payload.actor_name),
         action="bulk_request_documents",
         target_type="transaction_batch",
-        target_id=f"{len(txs)}_items",
+        target_id=f"{len(outstanding)}_items",
         note=msg[:490],
     ))
     db.commit()
-    return {"ok": True, "message_sent": msg, "count": len(txs)}
+    return {"ok": True, "message_sent": msg, "count": len(outstanding), "skipped": len(txs) - len(outstanding)}
 
 
-@router.get("/admin/client/{client_id}/export.xlsx")
+
+@router.get("/admin/client/{client_id}/export.xlsx", dependencies=[Depends(require_staff)])
 def export_client_money_xlsx(
     client_id: str,
     month: str | None = Query(None),
@@ -970,57 +1308,54 @@ def export_client_money_xlsx(
 ):
     import openpyxl
 
-    detail = get_admin_client_money_detail(
+    detail = get_admin_client_money_detail(  # noqa: F821  (existing function in the router)
         client_id=client_id, month=month, iban=None, stmt_type=None, status=None, db=db
     )
     wb = openpyxl.Workbook()
 
-    ws_sum = wb.active
-    ws_sum.title = "Summary"
-    ws_sum.append(["Client", client_id, "Currency", detail["currency"]])
-    ws_sum.append(["Total In", detail["summary"]["total_in"]])
-    ws_sum.append(["Total Out", detail["summary"]["total_out"]])
-    ws_sum.append(["Documented", detail["summary"]["documented"]])
-    ws_sum.append(["Unexplained", detail["summary"]["unexplained"]])
-    ws_sum.append(["Progress %", detail["summary"]["progress_pct"]])
+    ws = wb.active
+    ws.title = "Summary"
+    s = detail["summary"]
+    _add_sheet_rows(
+        ws,
+        ["Item", "Value"],
+        [
+            ["Client", client_id], ["Currency", detail["currency"]],
+            ["Total In", _num(s["total_in"])], ["Total Out", _num(s["total_out"])],
+            ["Documented", _num(s["documented"])], ["Unexplained", _num(s["unexplained"])],
+            ["Progress %", s["progress_pct"]],
+        ],
+    )
 
-    ws_stmt = wb.create_sheet("Statements")
-    ws_stmt.append(["Type", "Bank / Cash Method", "IBAN / Custodian", "Month", "Currency", "Opening", "Closing", "Total In", "Total Out", "Balance Status", "Diff", "Source", "Status"])
-    for s in detail["statements"]:
-        ws_stmt.append([
-            s["type"],
-            s["bank_name"] or s["cash_method"],
-            s["iban"] or s["custodian"],
-            s["month"],
-            s["currency"],
-            s["opening_balance"],
-            s["closing_balance"],
-            s["total_in"],
-            s["total_out"],
-            s["balance_status"],
-            s["balance_diff"],
-            s["source"],
-            s["status"],
-        ])
+    _add_sheet_rows(
+        wb.create_sheet("Statements"),
+        ["Type", "Bank / Cash Method", "IBAN / Custodian", "Month", "Currency", "Opening", "Closing",
+         "Total In", "Total Out", "Balance Status", "Diff", "Source", "Status"],
+        [
+            [st["type"], st["bank_name"] or st["cash_method"], st["iban"] or st["custodian"], st["month"],
+             st["currency"], st["opening_balance"], st["closing_balance"], st["total_in"], st["total_out"],
+             st["balance_status"], st["balance_diff"], st["source"], st["status"]]
+            for st in detail["statements"]
+        ],
+        money_cols=frozenset({5, 6, 7, 8, 10}),
+    )
 
-    ws_tx = wb.create_sheet("Transactions")
-    ws_tx.append(["Date", "Description", "Amount In", "Amount Out", "Matched", "Difference", "Status", "Note"])
-    for t in detail["transactions"]:
-        ws_tx.append([
-            t["date"],
-            t["description"],
-            t["amount_in"],
-            t["amount_out"],
-            t["matched_amount"],
-            t["difference"],
-            t["status"],
-            t["note"],
-        ])
+    _add_sheet_rows(
+        wb.create_sheet("Transactions"),
+        ["Date", "Description", "Amount In", "Amount Out", "Matched", "Difference", "Status", "Note",
+         "Counterparty", "Currency"],
+        [
+            [t["date"], t["description"], t["amount_in"], t["amount_out"], t["matched_amount"],
+             t["difference"], t["status"], t["note"], t["counterparty"], t["currency"]]
+            for t in detail["transactions"]
+        ],
+        money_cols=frozenset({2, 3, 4, 5}),
+    )
 
     out = io.BytesIO()
     wb.save(out)
     out.seek(0)
-    filename = f"{client_id}_MoneyTracking_{month or 'all'}.xlsx"
+    filename = f"{_safe_filename(client_id)}_MoneyTracking_{_safe_filename(month or 'all')}.xlsx"
     return StreamingResponse(
         out,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1028,63 +1363,40 @@ def export_client_money_xlsx(
     )
 
 
-@router.get("/admin/client/{client_id}/export.pdf")
+
+@router.get("/admin/client/{client_id}/export.pdf", dependencies=[Depends(require_staff)])
 def export_client_money_pdf(
     client_id: str,
     month: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
-    """Generate a lightweight valid PDF reconciliation report per client and month."""
-    detail = get_admin_client_money_detail(
+    """Reconciliation report: every open alert and every unmatched/partial row, paginated."""
+    detail = get_admin_client_money_detail(  # noqa: F821  (existing function in the router)
         client_id=client_id, month=month, iban=None, stmt_type=None, status=None, db=db
     )
+    s = detail["summary"]
+    open_tx = [t for t in detail["transactions"] if t["status"] in ("unmatched", "partial")]
+    max_tx = 400
     lines = [
         f"FinTax Reconciliation Report - {client_id} ({month or 'All Months'})",
         f"Health: {detail['health']} | Currency: {detail['currency']}",
-        f"Total In: {detail['summary']['total_in']} | Total Out: {detail['summary']['total_out']}",
-        f"Documented: {detail['summary']['documented']} ({detail['summary']['progress_pct']}%) | Unexplained: {detail['summary']['unexplained']}",
+        f"Total In: {s['total_in']} | Total Out: {s['total_out']}",
+        f"Documented: {s['documented']} ({s['progress_pct']}%) | Unexplained: {s['unexplained']}",
         f"Statements: {len(detail['statements'])} | Transactions: {len(detail['transactions'])} | Alerts: {len(detail['alerts'])}",
+        "",
         "--- ALERTS ---",
-        *[f"[{a['severity'].upper()}] {a['message']}" for a in detail["alerts"][:15]],
-        "--- UNMATCHED / PARTIAL TRANSACTIONS ---",
-        *[
-            f"{t['date']} | {t['description'][:45]} | Out: {t['amount_out']} | Diff: {t['difference']}"
-            for t in detail["transactions"]
-            if t["status"] in ("unmatched", "partial")
-        ][:20],
+        *[f"[{a['severity'].upper()}] {a['message']}" for a in detail["alerts"] if not a["resolved"]],
+        "",
+        f"--- UNMATCHED / PARTIAL TRANSACTIONS ({len(open_tx)}) ---",
+        *[f"{t['date']} | {t['description']} | Out: {t['amount_out']} | Diff: {t['difference']}" for t in open_tx[:max_tx]],
     ]
-    safe = lambda s: re.sub(r"[^\x20-\x7E]", "?", s).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-    y = 770
-    stream_cmds = ["BT /F1 10 Tf"]
-    for ln in lines:
-        stream_cmds.append(f"1 0 0 1 40 {y} Tm ({safe(ln)}) Tj")
-        y -= 15
-        if y < 50:
-            break
-    stream_cmds.append("ET")
-    stream_bytes = "\n".join(stream_cmds).encode("latin-1", errors="replace")
+    if len(open_tx) > max_tx:
+        lines.append(f"... and {len(open_tx) - max_tx} more rows. See the Excel export for the full list.")
 
-    objs = [
-        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
-        f"4 0 obj << /Length {len(stream_bytes)} >> stream\n".encode() + stream_bytes + b"\nendstream endobj\n",
-        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
-    ]
-    pdf = bytearray(b"%PDF-1.4\n")
-    offsets = []
-    for o in objs:
-        offsets.append(len(pdf))
-        pdf.extend(o)
-    xref_pos = len(pdf)
-    pdf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode())
-    for off in offsets:
-        pdf.extend(f"{off:010d} 00000 n \n".encode())
-    pdf.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode())
-
-    filename = f"{client_id}_Reconciliation_{month or 'all'}.pdf"
+    filename = f"{_safe_filename(client_id)}_Reconciliation_{_safe_filename(month or 'all')}.pdf"
     return StreamingResponse(
-        io.BytesIO(bytes(pdf)),
+        io.BytesIO(_build_pdf(lines)),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+

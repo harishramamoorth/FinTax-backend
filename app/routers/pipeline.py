@@ -460,6 +460,7 @@ def approve_booking(
 
     booking.status = "ready_for_export"
     if booking.counterparty_id:
+        from app.models import Counterparty
         from app.services.accounting.rules_engine import save_confirmed_rule
         cp = db.get(Counterparty, booking.counterparty_id)
         if cp is not None:
