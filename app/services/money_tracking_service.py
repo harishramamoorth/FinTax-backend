@@ -488,31 +488,15 @@ def find_duplicate_statement(
     db: Session,
     client_id: str,
     file_hash: str,
-    iban: str,
-    month: str,
-    period_from: str = "",
-    period_to: str = "",
 ) -> MoneyStatement | None:
-    """Detect duplicate statement by SHA-256 file_hash OR by (client_id + iban + period/month)."""
-    if file_hash:
-        by_hash = (
-            db.query(MoneyStatement)
-            .filter(MoneyStatement.client_id == client_id, MoneyStatement.file_hash == file_hash)
-            .first()
-        )
-        if by_hash:
-            return by_hash
-    norm_iban = normalize_iban(iban)
-    if norm_iban and month:
-        q = db.query(MoneyStatement).filter(
-            MoneyStatement.client_id == client_id,
-            MoneyStatement.iban == norm_iban,
-            MoneyStatement.month == month,
-        )
-        if period_from and period_to:
-            q = q.filter(MoneyStatement.period_from == period_from, MoneyStatement.period_to == period_to)
-        return q.first()
-    return None
+    """Find an already-uploaded statement only when its file content is identical."""
+    if not file_hash:
+        return None
+    return (
+        db.query(MoneyStatement)
+        .filter(MoneyStatement.client_id == client_id, MoneyStatement.file_hash == file_hash)
+        .first()
+    )
 
 
 def _parse_date_obj(date_str: str) -> datetime | None:
@@ -632,6 +616,13 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
         else:
             tx_q = tx_q.filter(MoneyTransaction.id == "__none__")
     transactions = tx_q.order_by(MoneyTransaction.date.asc()).all()
+    excluded_statement_ids = {
+        stmt.id for stmt in statements if stmt.type == "bank" and stmt.iban_mismatch
+    }
+    reportable_transactions = [
+        tx for tx in transactions if tx.statement_id not in excluded_statement_ids
+    ]
+    reportable_transaction_ids = {tx.id for tx in reportable_transactions}
 
     doc_q = db.query(MoneyDocument).filter(MoneyDocument.client_id == client_id)
     if month:
@@ -660,11 +651,36 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
     }
     doc_used: dict[str, int] = {}
     tx_manual_explained: dict[str, int] = {}
+    excluded_manual_explained: dict[str, int] = {}
+    excluded_transaction_ids = {
+        tx.id for tx in transactions if tx.statement_id in excluded_statement_ids
+    }
     for m in existing_matches:
+        if m.transaction_id in excluded_transaction_ids:
+            if m.match_type == "manual":
+                excluded_manual_explained[m.transaction_id] = (
+                    excluded_manual_explained.get(m.transaction_id, 0) + int(m.matched_amount_cents)
+                )
+            continue
+        if m.transaction_id not in reportable_transaction_ids:
+            continue
         doc_used[m.document_id] = doc_used.get(m.document_id, 0) + int(m.matched_amount_cents)
         tx_manual_explained[m.transaction_id] = tx_manual_explained.get(m.transaction_id, 0) + int(m.matched_amount_cents)
 
     for tx in transactions:
+        if tx.statement_id not in excluded_statement_ids:
+            continue
+        tx_amount = int(tx.amount_out_cents)
+        if tx.note and tx.status == "matched" and tx.explained_amount_cents >= tx_amount > 0:
+            continue
+        explained = min(tx_amount, excluded_manual_explained.get(tx.id, 0))
+        tx.explained_amount_cents = explained
+        if tx_amount > 0:
+            tx.status = "matched" if explained >= tx_amount else "partial" if explained > 0 else "unmatched"
+        else:
+            tx.status = "matched" if tx.amount_in_cents > 0 else "pending"
+
+    for tx in reportable_transactions:
         tx_amount = int(tx.amount_out_cents)
         if tx_amount <= 0:
             tx.status = "matched"
@@ -732,6 +748,8 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
     # Duplicate transaction detection
     seen_tx_keys: dict[tuple[str, str, int, int], MoneyTransaction] = {}
     for tx in transactions:
+        tx.duplicate_flag = False
+    for tx in reportable_transactions:
         key = (tx.date, (tx.description or "").lower()[:80], int(tx.amount_in_cents), int(tx.amount_out_cents))
         if key in seen_tx_keys:
             tx.duplicate_flag = True
@@ -781,6 +799,8 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
     ).all()
     by_account: dict[str, list[MoneyStatement]] = {}
     for s in all_client_stmts:
+        if s.type == "bank" and s.iban_mismatch:
+            continue
         acct_key = s.account_id or (f"bank:{s.iban}" if s.iban else f"cash:{s.cash_method}:{s.custodian}")
         by_account.setdefault(acct_key, []).append(s)
     for acct_key, slist in by_account.items():
@@ -807,7 +827,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
                 ))
 
     # Missing receipts
-    unmatched_txs = [t for t in transactions if t.amount_out_cents > 0 and t.status in ("unmatched", "partial")]
+    unmatched_txs = [
+        t for t in reportable_transactions
+        if t.amount_out_cents > 0 and t.status in ("unmatched", "partial")
+    ]
     if unmatched_txs:
         total_unexplained = sum(max(0, int(t.amount_out_cents) - int(t.explained_amount_cents)) for t in unmatched_txs)
         currency = statements[0].currency if statements else "EUR"
@@ -821,10 +844,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
 
     # Cash <-> Bank link
     cash_in_txs = [
-        t for t in transactions
+        t for t in reportable_transactions
         if t.amount_in_cents > 0 and any(s.id == t.statement_id and s.type == "cash" for s in statements)
     ]
-    for tx in transactions:
+    for tx in reportable_transactions:
         if tx.is_cash_withdrawal and tx.amount_out_cents > 0:
             tx_dt = _parse_date_obj(tx.date)
             matched_cash = any(
@@ -846,7 +869,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
                 ))
 
     # Round-amount outliers (>= 500.00 ending in 00)
-    round_outliers = [t for t in transactions if t.amount_out_cents >= 50000 and t.amount_out_cents % 10000 == 0 and t.status != "matched"]
+    round_outliers = [
+        t for t in reportable_transactions
+        if t.amount_out_cents >= 50000 and t.amount_out_cents % 10000 == 0 and t.status != "matched"
+    ]
     if round_outliers:
         db.add(MoneyAlert(
             client_id=client_id,
@@ -857,7 +883,7 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
         ))
 
     # Duplicate transactions
-    dup_count = sum(1 for t in transactions if t.duplicate_flag)
+    dup_count = sum(1 for t in reportable_transactions if t.duplicate_flag)
     if dup_count > 0:
         db.add(MoneyAlert(
             client_id=client_id,
@@ -868,7 +894,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
         ))
 
     # Orphan documents, near-miss, & foreign-currency mismatch
-    stmt_currencies = {s.currency for s in statements if s.currency}
+    stmt_currencies = {
+        s.currency for s in statements
+        if s.currency and s.id not in excluded_statement_ids
+    }
     for doc in documents:
         if stmt_currencies and doc.currency and doc.currency not in stmt_currencies:
             db.add(MoneyAlert(
@@ -881,7 +910,7 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
         if doc.amount_cents > 0 and doc_used.get(doc.id, 0) == 0:
             near_miss = next(
                 (
-                    tx for tx in transactions
+                    tx for tx in reportable_transactions
                     if tx.amount_out_cents > 0 and (tx.amount_out_cents == doc.amount_cents * 10 or doc.amount_cents == tx.amount_out_cents * 10)
                 ),
                 None,
@@ -909,7 +938,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
                 MoneyAccount.iban != "",
             ).all()
         }
-        month_ibans = {s.iban for s in statements if s.type == "bank" and s.iban}
+        month_ibans = {
+            s.iban for s in statements
+            if s.type == "bank" and s.iban and not s.iban_mismatch
+        }
         for missing_iban in sorted(saved_bank_ibans - month_ibans):
             db.add(MoneyAlert(
                 client_id=client_id,
@@ -972,7 +1004,7 @@ def create_statement_from_upload(
             raise ValueError("Cash box name or custodian is required.")
 
     file_hash = compute_file_hash(file_bytes) if file_bytes else ""
-    dup = find_duplicate_statement(db, client_id, file_hash, norm_iban, month, period_from, period_to)
+    dup = find_duplicate_statement(db, client_id, file_hash)
     if dup is not None:
         if not replace_existing:
             raise ValueError(f"DUPLICATE_STATEMENT:{dup.id}:This statement for {norm_iban or custodian} / {month} is already uploaded.")

@@ -246,46 +246,27 @@ def upload_file(
         month = month or now.month
         path_parts = ["clientauth", client_folder, str(year), category.value, f"{month:02d}"]
 
-    # 1. Save local copy so viewing/downloading in app is always instantaneous
-    storage_dir = Path(__file__).resolve().parent.parent / "storage" / category.value.lower() / client_folder
-    storage_dir.mkdir(parents=True, exist_ok=True)
     file_uuid = uuid.uuid4()
-    local_name = f"{file_uuid.hex[:8]}_{filename}"
-    local_file_path = storage_dir / local_name
-    local_file_path.write_bytes(file_bytes)
-
-    # 2. Assign local references first for instant 0ms persistence and fast HTTP response
-    folder_id = f"local_{client_folder}"
-    drive_file_id = f"local_{local_name}"
-
-    # Asynchronously upload to Google Drive in background task so HTTP response is instantaneous (<50ms)
-    def _sync_to_drive_async(file_uuid_val: uuid.UUID, parts: list[str], fname: str, local_str: str, mime_type: str, fsize: int):
-        try:
-            from app.database import SessionLocal
-            from app.drive_service import drive
-            p = Path(local_str)
-            if not p.exists():
-                print(f"[DRIVE] ⚠️  Local file missing, cannot sync to Drive: {local_str}", flush=True)
-                return
-            print(f"[DRIVE] ⬆️  Uploading '{fname}' to Google Drive path: {'/'.join(parts)} ...", flush=True)
-            gfolder_id = drive.ensure_path(parts)
-            with open(p, "rb") as fobj:
-                gfile_id = drive.upload(gfolder_id, fname, fobj, mime_type, fsize)
-            print(f"[DRIVE] ✅  Upload saved to Drive: '{fname}' → folder={gfolder_id}, fileId={gfile_id}", flush=True)
-            logger.info("Google Drive upload complete: %s -> folder %s, file ID %s", fname, gfolder_id, gfile_id)
-            with SessionLocal() as sdb:
-                file_row = sdb.query(DriveFile).filter(DriveFile.id == file_uuid_val).first()
-                if file_row:
-                    file_row.drive_file_id = gfile_id
-                    file_row.drive_folder_id = gfolder_id
-                    sdb.commit()
-                    print(f"[DRIVE] 🔗  DB record updated with real Drive fileId={gfile_id}", flush=True)
-        except Exception as drive_err:
-            print(f"[DRIVE] ❌  DRIVE UPLOAD FAILED for '{fname}': {drive_err}", flush=True)
-            logger.error("Google Drive background upload failed for %s: %s", fname, drive_err)
-
-    if background_tasks:
-        background_tasks.add_task(_sync_to_drive_async, file_uuid, path_parts, filename, str(local_file_path), mime, size)
+    try:
+        from .drive_service import drive
+        folder_id = drive.ensure_path(path_parts)
+        if not folder_id:
+            raise RuntimeError("Google Drive did not return a folder ID.")
+        drive_file_id = drive.upload(
+            folder_id=folder_id,
+            filename=filename,
+            fileobj=io.BytesIO(file_bytes),
+            mime=mime,
+            size=size,
+        )
+        if not drive_file_id:
+            raise RuntimeError("Google Drive did not return a file ID.")
+    except Exception as exc:
+        logger.exception("Google Drive upload failed for %s (client=%s)", filename, client_folder)
+        raise HTTPException(
+            status_code=503,
+            detail="Google Drive upload failed. The file was not saved; please retry.",
+        ) from exc
 
     warning = detect_document_unrelatedness(filename, category, file_bytes, document_type=document_type)
 
@@ -303,9 +284,25 @@ def upload_file(
         db.add(row)
         db.commit()
         db.refresh(row)
-    except Exception:
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(500, "Failed to save file record")
+        try:
+            from .drive_service import drive
+            drive.trash(drive_file_id)
+        except Exception:
+            logger.exception(
+                "Could not remove Drive file after database save failed (client=%s, file_id=%s)",
+                client_folder,
+                drive_file_id,
+            )
+        logger.exception("Failed to save uploaded file record (client=%s, file_id=%s)", client_folder, drive_file_id)
+        raise HTTPException(
+            status_code=500,
+            detail="The file reached Google Drive, but its database record could not be saved.",
+        ) from exc
+
+    from app.ws_events import publish_event
+    publish_event("files_updated", client_folder=client_folder, extra={"action": "upload"})
 
     # 3. PaddleOCR automatic extraction & persistent recording
     ocr_record = None
@@ -447,17 +444,22 @@ def upload_file(
             failed_row = db.get(DriveFile, file_uuid)
             if failed_row:
                 failed_row.warning = "OCR completed, but accounting pipeline registration failed."
-                db.commit()
-            raise HTTPException(
-                500,
-                "The file was uploaded, but its accounting pipeline record could not be saved.",
-            ) from pipeline_error
+                try:
+                    db.commit()
+                    row = failed_row
+                except Exception:
+                    db.rollback()
+                    logger.exception(
+                        "Could not save processing warning for uploaded file (file_id=%s)",
+                        file_uuid,
+                    )
+            logger.exception(
+                "File was saved to Drive and the database, but its accounting pipeline failed (file_id=%s)",
+                file_uuid,
+            )
 
     if background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
         background_tasks.add_task(auto_process_single_csv_document, client_folder, category.value, year, month, file_bytes, filename, document_type)
-
-    from app.ws_events import publish_event
-    publish_event("files_updated", client_folder=client_folder, extra={"action": "upload"})
 
     return row
 
@@ -920,9 +922,9 @@ def get_file_content(
     try:
         stream = drive.stream(row.drive_file_id)
         return StreamingResponse(stream, media_type=row.mime_type, headers=headers)
-    except Exception:
-        sample_bytes = f"%PDF-1.4\n% FinTax Document: {row.filename}\n% Client: {row.client_folder}\n% Verified Record\n".encode("utf-8")
-        return StreamingResponse(io.BytesIO(sample_bytes), media_type=row.mime_type or "application/pdf", headers=headers)
+    except Exception as exc:
+        logger.warning("Could not retrieve uploaded file %s from storage: %s", row.filename, exc)
+        raise HTTPException(502, "The uploaded file could not be retrieved from storage.") from exc
 
 
 @router.get("/files/{file_id}/staff-content")

@@ -12,6 +12,7 @@ from sqlalchemy import (
     JSON,
     Numeric,
     String,
+    Text,
     UniqueConstraint,
     func,
     Uuid,
@@ -81,6 +82,48 @@ class ClientAreaRecord(Base):
     record_type: Mapped[str] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(30), default="draft")
     data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class ClientTodoState(Base):
+    __tablename__ = "client_todo_states"
+
+    client_folder: Mapped[str] = mapped_column(String(255), primary_key=True)
+    configuration: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, default=None)
+    statuses: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class CalendarAppointment(Base):
+    __tablename__ = "calendar_appointments"
+    __table_args__ = (
+        Index("ix_calendar_appointments_time", "start_utc", "end_utc"),
+        Index("ix_calendar_appointments_client", "client_folder", "start_utc"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    client_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    title: Mapped[str] = mapped_column(String(255))
+    start_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    end_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    meeting_type: Mapped[str] = mapped_column(String(20))
+    people: Mapped[list[str]] = mapped_column(JSON, default=list)
+    location: Mapped[str] = mapped_column(String(500), default="")
+    note: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(32), default="confirmed", index=True)
+    source: Mapped[str] = mapped_column(String(20), default="team")
+    prospect: Mapped[bool] = mapped_column(Boolean, default=False)
+    proposed_start_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

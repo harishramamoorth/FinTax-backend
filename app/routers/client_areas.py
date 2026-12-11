@@ -1,6 +1,7 @@
 import json
 import re
 import uuid
+from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -22,6 +23,7 @@ from app.models import (
 )
 from app.routers.pipeline import require_staff
 from app.services.money_tracking_service import normalize_iban, run_reconciliation_checks, to_cents, validate_iban_mod97
+from app.ws_events import publish_event
 
 router = APIRouter(prefix="/api/client/areas", tags=["client-areas"])
 AREA_KEYS = {"stamm", "inv", "vert", "post", "fibu", "lohn", "term"}
@@ -40,12 +42,13 @@ class ClientAreaRecordUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     data: dict[str, Any]
+    status: Literal["draft", "submitted"] | None = None
 
 
 class ClientAreaReply(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    text: str = Field(min_length=1, max_length=4000)
+    text: str = Field(default="", max_length=4000)
     file_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
@@ -57,6 +60,7 @@ class ClientAreaStaffUpdate(BaseModel):
     fintax_reply: str | None = Field(default=None, max_length=4000)
     is_assessment: bool | None = None
     assessment_checked: bool | None = None
+    data: dict[str, Any] | None = None
 
 
 def _validate_area(area: str) -> None:
@@ -137,6 +141,14 @@ def _serialize(record: ClientAreaRecord) -> dict[str, Any]:
     }
 
 
+def _publish_area_change(record: ClientAreaRecord, action: str) -> None:
+    publish_event(
+        "client_area_updated",
+        client_folder=record.client_folder,
+        extra={"area": record.area, "record_type": record.record_type, "action": action},
+    )
+
+
 @router.get("/{area}/records")
 def list_client_area_records(
     area: str,
@@ -159,21 +171,57 @@ def list_client_area_records(
 @router.get("/staff/{area}/records")
 def list_client_area_records_for_staff(
     area: str,
-    client_folder: str = Query(..., min_length=1, max_length=255),
+    client_folder: str | None = Query(None, min_length=1, max_length=255),
     limit: int = Query(200, ge=1, le=500),
     _staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
     _validate_area(area)
-    if area != "fibu":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Client bookkeeping records not found.")
+    if area not in {"fibu", "lohn", "vert", "stamm", "post"}:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Client area records not found.")
+    if area == "fibu" and not client_folder:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A client folder is required for bookkeeping records.")
+    query = db.query(ClientAreaRecord).filter(ClientAreaRecord.area == area)
+    if client_folder:
+        query = query.filter(ClientAreaRecord.client_folder == client_folder)
+    if area == "fibu":
+        query = query.filter(ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission")))
+    records = query.order_by(ClientAreaRecord.updated_at.desc(), ClientAreaRecord.created_at.desc()).limit(limit).all()
+    if area in {"stamm", "post", "vert"}:
+        client_accounts = db.query(ClientAccount).order_by(ClientAccount.company_name).all()
+        clients = {client.client_folder: client.company_name for client in client_accounts}
+        client_directory = [
+            {
+                "id": str(client.id),
+                "client_folder": client.client_folder,
+                "company_name": client.company_name,
+                "username": client.username,
+                "email": client.email or "",
+                "country": client.country,
+                "currency": client.currency,
+                "created_at": client.created_at.isoformat() if client.created_at else "",
+                "is_active": client.is_active,
+            }
+            for client in client_accounts
+        ]
+    else:
+        clients = {
+            client.client_folder: client.company_name
+            for client in db.query(ClientAccount)
+            .filter(ClientAccount.client_folder.in_({record.client_folder for record in records}))
+            .all()
+        } if records else {}
+        client_directory = []
 
-    query = db.query(ClientAreaRecord).filter(
-        ClientAreaRecord.client_folder == client_folder,
-        ClientAreaRecord.area == area,
-        ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission")),
-    )
-    records = query.order_by(ClientAreaRecord.created_at.desc()).limit(limit).all()
+    statement_hash_by_file_id: dict[str, str] = {}
+    statement_hashes_by_file_period: dict[tuple[str, str], set[str]] = defaultdict(set)
+    if area == "fibu":
+        statement_query = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_folder)
+        for statement in statement_query.all():
+            if not statement.file_hash:
+                continue
+            statement_hash_by_file_id[statement.drive_file_id] = statement.file_hash
+            statement_hashes_by_file_period[(statement.filename, statement.month)].add(statement.file_hash)
 
     allowed_data_keys = {
         "account_id",
@@ -198,15 +246,35 @@ def list_client_area_records_for_staff(
     results = []
     for record in records:
         data = record.data or {}
+        visible_data = dict(data) if area in {"lohn", "vert", "stamm", "post"} else {
+            key: data[key] for key in allowed_data_keys if key in data
+        }
+        file_id = str(data.get("file_id") or "")
+        file_name = str(data.get("file_name") or "")
+        period = str(data.get("period") or "")
+        document_group = str(data.get("document_group") or "")
+        content_hash = statement_hash_by_file_id.get(file_id) if area == "fibu" and document_group in {
+            "bank_statement",
+            "cash_statement",
+        } else None
+        if not content_hash and document_group in {"bank_statement", "cash_statement"}:
+            matching_hashes = statement_hashes_by_file_period.get((file_name, period), set())
+            if len(matching_hashes) == 1:
+                content_hash = next(iter(matching_hashes))
+        if content_hash:
+            visible_data["file_hash"] = content_hash
         results.append({
             "id": str(record.id),
+            "client_folder": record.client_folder,
+            "company_name": clients.get(record.client_folder, record.client_folder),
             "record_type": record.record_type,
             "status": record.status,
-            "data": {key: data[key] for key in allowed_data_keys if key in data},
+            "data": visible_data,
             "created_at": record.created_at.isoformat() if record.created_at else "",
+            "updated_at": record.updated_at.isoformat() if record.updated_at else "",
         })
 
-    return {"client_folder": client_folder, "records": results}
+    return {"client_folder": client_folder, "records": results, "clients": client_directory}
 
 
 @router.post("/{area}/records", status_code=status.HTTP_201_CREATED)
@@ -418,6 +486,7 @@ def create_client_area_record(
         run_reconciliation_checks(db, client.client_folder, month=money_document.month or None)
     if cash_entry_cents is not None:
         run_reconciliation_checks(db, client.client_folder, month=cash_entry_month)
+    _publish_area_change(record, "create")
     return _serialize(record)
 
 
@@ -440,8 +509,11 @@ def update_client_area_draft(
         _validate_owned_files(db, client, file_ids)
     _validate_record_data(request.data)
     record.data = request.data
+    if request.status is not None:
+        record.status = request.status
     db.commit()
     db.refresh(record)
+    _publish_area_change(record, "update")
     return _serialize(record)
 
 
@@ -456,8 +528,15 @@ def delete_client_area_draft(
     record = _get_scoped_record(db, client, area, record_id)
     if record.status != "draft":
         raise HTTPException(status.HTTP_409_CONFLICT, "Only draft records can be deleted.")
+    client_folder = record.client_folder
+    record_type = record.record_type
     db.delete(record)
     db.commit()
+    publish_event(
+        "client_area_updated",
+        client_folder=client_folder,
+        extra={"area": area, "record_type": record_type, "action": "delete"},
+    )
 
 
 @router.post("/{area}/records/{record_id}/reply")
@@ -486,8 +565,10 @@ def reply_to_client_area_query(
     data["client_replies"] = replies
     _validate_record_data(data)
     record.data = data
+    record.status = "submitted"
     db.commit()
     db.refresh(record)
+    _publish_area_change(record, "reply")
     return _serialize(record)
 
 
@@ -515,6 +596,7 @@ def mark_client_area_record_paid(
     record.data = data
     db.commit()
     db.refresh(record)
+    _publish_area_change(record, "paid")
     return _serialize(record)
 
 
@@ -541,9 +623,63 @@ def update_client_area_record_by_staff(
     data = dict(record.data or {})
     updates = request.model_dump(exclude_unset=True)
     record.status = updates.pop("status")
+    data_updates = updates.pop("data", None)
+    if data_updates is not None:
+        data.update(data_updates)
     data.update(updates)
     _validate_record_data(data)
     record.data = data
     db.commit()
     db.refresh(record)
+    _publish_area_change(record, "staff_update")
     return _serialize(record)
+
+
+@router.delete("/staff/{area}/records/{record_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_client_area_record_by_staff(
+    area: str,
+    record_id: str,
+    _staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    _validate_area(area)
+    if area != "fibu":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Client bookkeeping record not found.")
+    try:
+        record_uuid = uuid.UUID(record_id)
+    except ValueError as error:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Record not found.") from error
+    record = (
+        db.query(ClientAreaRecord)
+        .filter(
+            ClientAreaRecord.id == record_uuid,
+            ClientAreaRecord.area == area,
+        )
+        .first()
+    )
+    if record is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Record not found.")
+
+    record_data = dict(record.data or {})
+    if record.record_type == "bank_account":
+        account_id = str(record_data.get("money_account_id") or "")
+        account = (
+            db.query(MoneyAccount)
+            .filter(
+                MoneyAccount.id == account_id,
+                MoneyAccount.client_id == record.client_folder,
+            )
+            .first()
+        )
+        if account is not None:
+            account.active = False
+
+    client_folder = record.client_folder
+    record_type = record.record_type
+    db.delete(record)
+    db.commit()
+    publish_event(
+        "client_area_updated",
+        client_folder=client_folder,
+        extra={"area": area, "record_type": record_type, "action": "staff_delete"},
+    )

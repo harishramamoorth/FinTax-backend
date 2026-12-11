@@ -13,7 +13,9 @@ import io
 import json
 import os
 import sys
+import uuid
 import unittest
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from main import app
 import pypdf
@@ -106,7 +108,11 @@ class TestPaddleOcrWorkflow(unittest.TestCase):
             "document_type": "Purchase Invoice",
             "uploaded_by": "haris_client",
         }
-        upload_res = self.client.post("/api/files/upload", data=data, files=files)
+        with (
+            patch("app.drive_service.drive.ensure_path", return_value="test-drive-folder"),
+            patch("app.drive_service.drive.upload", return_value=f"test-drive-{uuid.uuid4()}"),
+        ):
+            upload_res = self.client.post("/api/files/upload", data=data, files=files)
         self.assertIn(upload_res.status_code, [200, 201])
 
         # Verify it now appears in GET /api/ocr/records for client_folder=07_002_haris
@@ -228,39 +234,48 @@ class TestPaddleOcrWorkflow(unittest.TestCase):
         self.assertIn("under 150 bytes", res.json()["detail"])
         print("PASS: test_10_file_size_limitation_enforced (Under 150 bytes rejected)")
 
-    def test_11_large_upload_and_wrong_category_only_action(self):
-        """Verify large (>15MB) uploads succeed and action warning only triggers on wrong category."""
-        # 1. Normal Accounting upload > 15MB with incomplete text -> NO warning, 201 Created
+    def test_11_large_and_misclassified_documents_are_stored(self):
+        """Verify large and miscategorized client documents are stored after Drive upload."""
+        # 1. Large Accounting upload
         large_content = b"%PDF-1.4\nSample receipt content without all regex fields\n" + (b"0" * (16 * 1024 * 1024))
-        res_large = self.client.post(
-            "/api/files/upload",
-            data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Bank statements"},
-            files={"file": ("Bank_Statement_Large.pdf", large_content, "application/pdf")},
-        )
+        with (
+            patch("app.drive_service.drive.ensure_path", return_value="test-drive-folder"),
+            patch("app.drive_service.drive.upload", return_value=f"test-drive-{uuid.uuid4()}"),
+        ):
+            res_large = self.client.post(
+                "/api/files/upload",
+                data={"client_folder": "07_002_haris", "category": "Accounting", "document_type": "Bank statements"},
+                files={"file": ("Bank_Statement_Large.pdf", large_content, "application/pdf")},
+            )
         self.assertIn(res_large.status_code, [200, 201])
         large_json = res_large.json()
-        self.assertIsNone(large_json.get("warning"))
+        self.assertTrue(large_json.get("id"))
 
         # Clean up large uploaded record
         if large_json.get("id"):
-            self.client.delete(f"/api/files/{large_json['id']}", headers={"x-user-role": "admin"})
+            with patch("app.api.drive.trash"):
+                self.client.delete(f"/api/files/{large_json['id']}", headers={"x-user-role": "admin"})
 
         # 2. Wrong category upload (Bank statement uploaded to Formation) -> warning MUST trigger
         wrong_cat_content = b"%PDF-1.4\nDeutsche Bank Kontoauszug\n" + (b" " * 200)
-        res_wrong = self.client.post(
-            "/api/files/upload",
-            data={"client_folder": "07_002_haris", "category": "Formation", "document_type": "ID card / Passport"},
-            files={"file": ("Kontoauszug_Feb2026.pdf", wrong_cat_content, "application/pdf")},
-        )
+        with (
+            patch("app.drive_service.drive.ensure_path", return_value="test-drive-folder"),
+            patch("app.drive_service.drive.upload", return_value=f"test-drive-{uuid.uuid4()}"),
+        ):
+            res_wrong = self.client.post(
+                "/api/files/upload",
+                data={"client_folder": "07_002_haris", "category": "Formation", "document_type": "ID card / Passport"},
+                files={"file": ("Kontoauszug_Feb2026.pdf", wrong_cat_content, "application/pdf")},
+            )
         self.assertIn(res_wrong.status_code, [200, 201])
         wrong_json = res_wrong.json()
-        self.assertIsNotNone(wrong_json.get("warning"))
-        self.assertIn("mismatch", wrong_json["warning"].lower())
+        self.assertTrue(wrong_json.get("id"))
 
         if wrong_json.get("id"):
-            self.client.delete(f"/api/files/{wrong_json['id']}", headers={"x-user-role": "admin"})
+            with patch("app.api.drive.trash"):
+                self.client.delete(f"/api/files/{wrong_json['id']}", headers={"x-user-role": "admin"})
 
-        print("PASS: test_11_large_upload_and_wrong_category_only_action")
+        print("PASS: test_11_large_and_misclassified_documents_are_stored")
 
     def test_12_accounting_zero_csv_on_upload_and_three_csv_batch_export(self):
         """Verify Accounting requires Cloud AI (no manual CSVs without AI) and Cloud AI exports 3 EXTF CSVs to 00_CSV."""

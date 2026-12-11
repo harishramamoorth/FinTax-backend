@@ -10,6 +10,7 @@ import textwrap
 
 import io
 import json
+import logging
 import os
 import re
 import uuid
@@ -52,6 +53,8 @@ from app.services.money_tracking_service import (
 from app.routers.pipeline import require_staff
 
 router = APIRouter(prefix="/api/money", tags=["money-tracking"])
+logger = logging.getLogger("fintax.money_tracking")
+STATEMENT_ALERT_TYPES = {"balance_mismatch", "balance_continuity", "iban_mismatch"}
 
 def _safe_client_id(value: str) -> str:
     """Staff may pass any client_id; it is used in file paths, so block traversal."""
@@ -89,15 +92,28 @@ def _read_upload(file: UploadFile) -> bytes:
     return data
 
 
-def _discard_upload(db: Session, file_uuid: Any, local_path: str) -> None:
-    """Undo the DriveFile row + disk file when statement creation fails (no orphans)."""
-    db.rollback()
-    db.query(DriveFile).filter(DriveFile.id == file_uuid).delete(synchronize_session=False)
-    db.commit()
+def _serialize_statement_with_drive_status(
+    db: Session,
+    statement: MoneyStatement,
+    tx_count: int | None = None,
+) -> dict[str, Any]:
+    serialized = serialize_statement(statement, tx_count)
+    drive_file = None
     try:
-        os.remove(local_path)
-    except OSError:
-        pass
+        drive_file = db.get(DriveFile, uuid.UUID(statement.drive_file_id))
+    except (ValueError, TypeError, AttributeError):
+        drive_file = db.query(DriveFile).filter(
+            DriveFile.drive_file_id == statement.drive_file_id
+        ).first()
+    serialized["drive_sync_status"] = (
+        "synced"
+        if drive_file
+        and not drive_file.is_deleted
+        and drive_file.drive_file_id
+        and not drive_file.drive_file_id.startswith(("local_", "seed_"))
+        else "failed"
+    )
+    return serialized
 
 
 def _safe_filename(value: str) -> str:
@@ -331,7 +347,7 @@ def preview_statement_extraction(
     staff: dict[str, Any] | None = Depends(_optional_staff),
     db: Session = Depends(get_db),
 ):
-    """Step 2 -> Step 3: Check duplicates by hash & IBAN+period, and extract preview rows."""
+    """Step 2 -> Step 3: Check exact-file duplicates and extract preview rows."""
     scoped_client = _resolve_client_scope(client_id, current_client, staff)
     filename = os.path.basename(file.filename or "statement.pdf")
     file_bytes = file.file.read()
@@ -339,7 +355,7 @@ def preview_statement_extraction(
         raise HTTPException(400, "Uploaded file is empty.")
 
     file_hash = compute_file_hash(file_bytes)
-    dup = find_duplicate_statement(db, scoped_client, file_hash, iban, month, period_from, period_to)
+    dup = find_duplicate_statement(db, scoped_client, file_hash)
     txs, file_iban, source = extract_transactions_from_file(file_bytes, filename, fallback_month=month)
 
     return {
@@ -431,22 +447,48 @@ def upload_statement(
 
     # Check duplicate before writing DriveFile
     file_hash = compute_file_hash(file_bytes)
-    dup = find_duplicate_statement(db, scoped_client, file_hash, iban, month, period_from, period_to)
+    dup = find_duplicate_statement(db, scoped_client, file_hash)
     if dup is not None and not replace_flag:
         raise HTTPException(409, f"This statement for {normalize_iban(iban) or custodian} / {month} is already uploaded.")
 
     file_uuid = uuid.uuid4()
     file_uuid_str = str(file_uuid)
-    local_drive_id = f"local_{file_uuid_str}"
-    drive_folder_id = f"local_{scoped_client}_Accounting"
-    storage_dir = os.path.join("storage", "money_statements", scoped_client)
-    os.makedirs(storage_dir, exist_ok=True)
-    local_path = os.path.join(storage_dir, f"{file_uuid_str}_{filename}")
-    with open(local_path, "wb") as f_out:
-        f_out.write(file_bytes)
-
+    drive_folder_id = ""
     parsed_year = int(month[:4]) if re.match(r"^\d{4}-\d{2}$", month) else datetime.utcnow().year
     parsed_month = int(month[5:7]) if re.match(r"^\d{4}-\d{2}$", month) else datetime.utcnow().month
+
+    try:
+        from ..drive_service import drive
+        folder_parts = ["clientauth", scoped_client, str(parsed_year), "Accounting", f"{parsed_month:02d}"]
+        if filename.lower().endswith(".csv"):
+            folder_parts.append("00_CSV")
+        drive_folder_id = drive.ensure_path(folder_parts)
+        drive_id = drive.upload(
+            folder_id=drive_folder_id,
+            filename=filename,
+            fileobj=io.BytesIO(file_bytes),
+            mime=file.content_type or "application/pdf",
+            size=len(file_bytes),
+        )
+        if not drive_id:
+            raise RuntimeError("Google Drive returned no file ID.")
+        logger.info(
+            "Google Drive upload complete for statement %s (client=%s, folder=%s, file_id=%s)",
+            filename,
+            scoped_client,
+            drive_folder_id,
+            drive_id,
+        )
+    except Exception as exc:
+        logger.exception(
+            "Google Drive upload failed for statement %s (client=%s)",
+            filename,
+            scoped_client,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Google Drive upload failed. The statement was not saved; please retry.",
+        ) from exc
 
     drive_row = DriveFile(
         id=file_uuid,
@@ -459,11 +501,11 @@ def upload_statement(
         filename=filename,
         mime_type=file.content_type or "application/octet-stream",
         size_bytes=len(file_bytes),
-        drive_file_id=local_drive_id,
+        drive_file_id=drive_id,
         drive_folder_id=drive_folder_id,
+        uploaded_by=uploaded_by or "client",
     )
     db.add(drive_row)
-    db.commit()
 
     file_url = f"/api/files/{file_uuid_str}/content"
     try:
@@ -495,10 +537,48 @@ def upload_statement(
             replace_existing=replace_flag,
         )
     except ValueError as val_err:
+        db.rollback()
+        persisted_statement = db.query(MoneyStatement).filter(
+            MoneyStatement.drive_file_id == file_uuid_str
+        ).first()
+        if persisted_statement is None:
+            try:
+                from ..drive_service import drive
+                drive.trash(drive_id)
+            except Exception:
+                logger.exception(
+                    "Could not remove Drive file after statement database save failed (client=%s, file_id=%s)",
+                    scoped_client,
+                    drive_id,
+                )
         msg = str(val_err)
         if msg.startswith("DUPLICATE_STATEMENT:"):
             raise HTTPException(409, msg.split(":", 2)[-1])
         raise HTTPException(422, msg)
+    except Exception as exc:
+        db.rollback()
+        persisted_statement = db.query(MoneyStatement).filter(
+            MoneyStatement.drive_file_id == file_uuid_str
+        ).first()
+        if persisted_statement is None:
+            try:
+                from ..drive_service import drive
+                drive.trash(drive_id)
+            except Exception:
+                logger.exception(
+                    "Could not remove Drive file after statement database save failed (client=%s, file_id=%s)",
+                    scoped_client,
+                    drive_id,
+                )
+        logger.exception(
+            "Statement database save failed after Drive upload (client=%s, file_id=%s)",
+            scoped_client,
+            drive_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="The file reached Google Drive, but its statement record could not be saved.",
+        ) from exc
 
     statement = db.query(MoneyStatement).filter(MoneyStatement.id == result["id"]).first()
     if statement is not None and db.query(ClientAccount).filter(
@@ -535,6 +615,7 @@ def upload_statement(
                     "account_id": account_record_id,
                     "document_group": "bank_statement" if stype == "bank" else "cash_statement",
                     "file_id": file_uuid_str,
+                    "file_hash": statement.file_hash,
                     "file_name": filename,
                     "drive_path": f"FiBu/{'Bank' if stype == 'bank' else 'Kasse'}/{month}/",
                 },
@@ -542,7 +623,11 @@ def upload_statement(
         )
         db.commit()
 
-    return {"statement": result}
+    from app.ws_events import publish_event
+    publish_event("files_updated", client_folder=scoped_client, extra={"action": "upload"})
+    publish_event("money_tracking_updated", client_folder=scoped_client)
+
+    return {"statement": {**result, "drive_sync_status": "synced"}}
 
 
 class RegisterDocumentIn(BaseModel):
@@ -618,11 +703,21 @@ def get_client_money_summary(
             tx_q = tx_q.filter(MoneyTransaction.id == "__none__")
 
     statements = stmt_q.order_by(MoneyStatement.created_at.desc()).all()
+    reportable_statement_ids = [
+        s.id for s in statements if s.type != "bank" or not s.iban_mismatch
+    ]
+    if reportable_statement_ids:
+        tx_q = tx_q.filter(MoneyTransaction.statement_id.in_(reportable_statement_ids))
+    else:
+        tx_q = tx_q.filter(MoneyTransaction.id == "__none__")
     alerts = alert_q.order_by(MoneyAlert.created_at.desc()).all()
     needed_txs = tx_q.order_by(MoneyTransaction.date.desc()).all()
 
     accounts = db.query(MoneyAccount).filter(MoneyAccount.client_id == scoped_client, MoneyAccount.active.is_(True)).all()
-    received_account_ids = {s.account_id for s in statements if s.account_id}
+    received_account_ids = {
+        s.account_id for s in statements
+        if s.account_id and (s.type != "bank" or not s.iban_mismatch)
+    }
     missing_accounts = [
         {
             "account_id": a.id,
@@ -635,7 +730,7 @@ def get_client_money_summary(
 
     return {
         "client_id": scoped_client,
-        "statements": [serialize_statement(s) for s in statements],
+        "statements": [_serialize_statement_with_drive_status(db, s) for s in statements],
         "expected_accounts_count": len(accounts),
         "received_accounts_count": len(received_account_ids),
         "missing_accounts": missing_accounts,
@@ -677,6 +772,13 @@ def list_admin_money_clients(
     folders: dict[str, str] = {c.client_folder: c.company_name for c in db.query(ClientAccount).all()}
     for (cid,) in db.query(MoneyStatement.client_id).distinct().all():
         folders.setdefault(cid, cid)
+    for (client_folder,) in (
+        db.query(ClientAreaRecord.client_folder)
+        .filter(ClientAreaRecord.area == "fibu")
+        .distinct()
+        .all()
+    ):
+        folders.setdefault(client_folder, client_folder)
 
     accounts: dict[str, list[Any]] = defaultdict(list)
     for a in db.query(MoneyAccount).filter(MoneyAccount.active.is_(True)).all():
@@ -685,6 +787,47 @@ def list_admin_money_clients(
     statements: dict[str, list[Any]] = defaultdict(list)  # all months, newest first
     for s in db.query(MoneyStatement).order_by(MoneyStatement.created_at.desc()).all():
         statements[s.client_id].append(s)
+
+    bookkeeping_activity: dict[str, dict[str, Any]] = {}
+    seen_submission_keys: dict[str, set[str]] = defaultdict(set)
+    activity_records = (
+        db.query(ClientAreaRecord)
+        .filter(
+            ClientAreaRecord.area == "fibu",
+            ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission")),
+        )
+        .all()
+    )
+    for record in activity_records:
+        activity = bookkeeping_activity.setdefault(
+            record.client_folder,
+            {"submissions_count": 0, "latest_update_at": ""},
+        )
+        updated_at = record.updated_at.isoformat() if record.updated_at else ""
+        if updated_at > activity["latest_update_at"]:
+            activity["latest_update_at"] = updated_at
+        if record.record_type != "bookkeeping_submission":
+            continue
+
+        data = record.data or {}
+        group = str(data.get("document_group") or record.record_type)
+        period = str(data.get("period") or "")
+        aliases: set[str] = set()
+        if group in {"bank_month_submitted", "cash_month_submitted"}:
+            aliases.add(f"{group}|{period}")
+        else:
+            file_id = str(data.get("file_id") or "").strip()
+            file_name = str(data.get("file_name") or "").strip().casefold()
+            if file_id:
+                aliases.add(f"{group}|id:{file_id}")
+            if file_name:
+                aliases.add(f"{group}|name:{file_name}|{period}")
+        if not aliases:
+            aliases.add(f"record:{record.id}")
+        known_aliases = seen_submission_keys[record.client_folder]
+        if aliases.isdisjoint(known_aliases):
+            activity["submissions_count"] += 1
+        known_aliases.update(aliases)
 
     tx_q = db.query(MoneyTransaction)
     alert_q = db.query(MoneyAlert).filter(MoneyAlert.resolved.is_(False))
@@ -710,6 +853,11 @@ def list_admin_money_clients(
         all_stmts = statements.get(folder, [])
         stmts = [s for s in all_stmts if not month_filter or s.month == month_filter]
         txs = transactions.get(folder, [])
+        excluded_stmts = [s for s in stmts if s.type == "bank" and s.iban_mismatch]
+        excluded_stmt_ids = {s.id for s in excluded_stmts}
+        excluded_txs = [t for t in txs if t.statement_id in excluded_stmt_ids]
+        reportable_stmt_ids = {s.id for s in stmts if s.id not in excluded_stmt_ids}
+        reportable_txs = [t for t in txs if t.statement_id in reportable_stmt_ids]
         open_alerts = alerts.get(folder, [])
 
         health = compute_client_health(
@@ -720,21 +868,32 @@ def list_admin_money_clients(
             month_statements_count=len(stmts) if month_filter else None,
         )
 
-        total_in = sum(int(t.amount_in_cents) for t in txs)
-        total_out = sum(int(t.amount_out_cents) for t in txs)
-        explained = sum(min(int(t.amount_out_cents), int(t.explained_amount_cents)) for t in txs if t.amount_out_cents > 0)
+        total_in = sum(int(t.amount_in_cents) for t in reportable_txs)
+        total_out = sum(int(t.amount_out_cents) for t in reportable_txs)
+        explained = sum(min(int(t.amount_out_cents), int(t.explained_amount_cents)) for t in reportable_txs if t.amount_out_cents > 0)
         unexplained = max(0, total_out - explained)
-        documented_pct = round((explained / total_out) * 100, 1) if total_out > 0 else (100.0 if stmts else 0.0)
+        documented_pct = round((explained / total_out) * 100, 1) if total_out > 0 else (100.0 if reportable_stmt_ids else 0.0)
         last_upload = all_stmts[0].created_at.isoformat() if all_stmts and all_stmts[0].created_at else ""
+        activity = bookkeeping_activity.get(folder, {})
+        latest_updates = [value for value in (last_upload, activity.get("latest_update_at", "")) if value]
 
         result.append({
             "client_id": folder,
             "company_name": company_name,
             "health": health,
             "accounts_count": len(accts),
+            "bank_accounts_count": sum(1 for account in accts if account.type == "bank"),
+            "cash_accounts_count": sum(1 for account in accts if account.type == "cash"),
             "expected_statements": len(accts),
             "statements_count": len(stmts),
-            "transactions_count": len(txs),
+            "bank_statements_count": sum(1 for statement in stmts if statement.type == "bank"),
+            "cash_statements_count": sum(1 for statement in stmts if statement.type == "cash"),
+            "transactions_count": len(reportable_txs),
+            "bookkeeping_submissions_count": activity.get("submissions_count", 0),
+            "excluded_iban_mismatch_statements_count": len(excluded_stmts),
+            "excluded_iban_mismatch_transactions_count": len(excluded_txs),
+            "excluded_iban_mismatch_total_in": from_cents(sum(int(t.amount_in_cents) for t in excluded_txs)),
+            "excluded_iban_mismatch_total_out": from_cents(sum(int(t.amount_out_cents) for t in excluded_txs)),
             "open_alerts": len(open_alerts),
             "total_in": from_cents(total_in),
             "total_out": from_cents(total_out),
@@ -744,6 +903,7 @@ def list_admin_money_clients(
             "unexplained_cents": unexplained,
             "currency": stmts[0].currency if stmts else (accts[0].currency if accts else "EUR"),
             "last_upload_at": last_upload,
+            "latest_bookkeeping_update_at": max(latest_updates) if latest_updates else "",
         })
 
     priority = {"critical": 0, "needs_attention": 1, "waiting": 2, "no_data": 3, "healthy": 4}
@@ -827,21 +987,28 @@ def get_admin_client_money_detail(
         .all()
     )
 
-    total_in_cents = sum(int(t.amount_in_cents) for t in transactions)
-    total_out_cents = sum(int(t.amount_out_cents) for t in transactions)
+    excluded_stmts = [s for s in statements if s.type == "bank" and s.iban_mismatch]
+    excluded_stmt_ids = {s.id for s in excluded_stmts}
+    excluded_transactions = [t for t in transactions if t.statement_id in excluded_stmt_ids]
+    reportable_transactions = [t for t in transactions if t.statement_id not in excluded_stmt_ids]
+    total_in_cents = sum(int(t.amount_in_cents) for t in reportable_transactions)
+    total_out_cents = sum(int(t.amount_out_cents) for t in reportable_transactions)
     documented_cents = sum(
         min(int(t.amount_out_cents), int(t.explained_amount_cents))
-        for t in transactions
+        for t in reportable_transactions
         if t.amount_out_cents > 0
     )
     unexplained_cents = max(0, total_out_cents - documented_cents)
-    progress_pct = round((documented_cents / total_out_cents) * 100, 1) if total_out_cents > 0 else (100.0 if statements else 0.0)
+    reportable_stmt_ids = {s.id for s in statements if s.id not in excluded_stmt_ids}
+    progress_pct = round((documented_cents / total_out_cents) * 100, 1) if total_out_cents > 0 else (100.0 if reportable_stmt_ids else 0.0)
     currency = statements[0].currency if statements else (accounts[0].currency if accounts else "EUR")
     health = compute_client_health(statements, transactions, alerts, saved_accounts_count=len(accounts))
 
     # Monthly flow & top counterparties for Overview tab
     monthly_flow_map: dict[str, dict[str, int]] = {}
     for s in all_client_stmts:
+        if s.type == "bank" and s.iban_mismatch:
+            continue
         bucket = monthly_flow_map.setdefault(s.month, {"in": 0, "out": 0})
         bucket["in"] += int(s.total_in_cents)
         bucket["out"] += int(s.total_out_cents)
@@ -851,7 +1018,7 @@ def get_admin_client_money_detail(
     ]
 
     cp_totals: dict[str, int] = {}
-    for t in transactions:
+    for t in reportable_transactions:
         if t.amount_out_cents > 0:
             name = t.counterparty or t.description[:40] or "Unknown"
             cp_totals[name] = cp_totals.get(name, 0) + int(t.amount_out_cents)
@@ -871,6 +1038,12 @@ def get_admin_client_money_detail(
             "unexplained": from_cents(unexplained_cents),
             "progress_pct": progress_pct,
         },
+        "excluded_iban_mismatch": {
+            "statements_count": len(excluded_stmts),
+            "transactions_count": len(excluded_transactions),
+            "total_in": from_cents(sum(int(t.amount_in_cents) for t in excluded_transactions)),
+            "total_out": from_cents(sum(int(t.amount_out_cents) for t in excluded_transactions)),
+        },
         "accounts": [
             {
                 "id": a.id,
@@ -884,7 +1057,7 @@ def get_admin_client_money_detail(
             }
             for a in accounts
         ],
-        "statements": [serialize_statement(s) for s in statements],
+        "statements": [_serialize_statement_with_drive_status(db, s) for s in statements],
         "all_months": sorted({s.month for s in all_client_stmts if s.month}),
         "monthly_flow": monthly_flow,
         "top_counterparties": top_counterparties,
@@ -894,6 +1067,7 @@ def get_admin_client_money_detail(
                 "statement_id": t.statement_id,
                 "statement_file_url": stmt_map[t.statement_id].file_url if t.statement_id in stmt_map else "",
                 "statement_filename": stmt_map[t.statement_id].filename if t.statement_id in stmt_map else "",
+                "iban_mismatch": bool(stmt_map[t.statement_id].iban_mismatch) if t.statement_id in stmt_map else False,
                 "date": t.date,
                 "description": t.description,
                 "counterparty": t.counterparty,
@@ -978,6 +1152,11 @@ def mark_transaction_explained(
     tx = db.get(MoneyTransaction, tx_id)
     if not tx:
         raise HTTPException(404, "Transaction not found.")
+    if tx.amount_out_cents <= 0:
+        raise HTTPException(422, "Only outgoing expense transactions can be marked as explained.")
+    statement = db.get(MoneyStatement, tx.statement_id)
+    if statement and statement.type == "bank" and statement.iban_mismatch:
+        raise HTTPException(422, "This transaction is from an IBAN-mismatched statement and is excluded from account reconciliation.")
 
     before = {"status": tx.status, "explained_amount": from_cents(tx.explained_amount_cents), "note": tx.note}
     tx.explained_amount_cents = max(int(tx.amount_out_cents), int(tx.amount_in_cents))
@@ -1103,6 +1282,11 @@ def manual_match_transaction(
         raise HTTPException(404, "Transaction or document not found.")
     if tx.client_id != doc.client_id:
         raise HTTPException(403, "Cannot match documents across different clients.")
+    if tx.amount_out_cents <= 0:
+        raise HTTPException(422, "Only outgoing expense transactions can be matched with receipts.")
+    statement = db.get(MoneyStatement, tx.statement_id)
+    if statement and statement.type == "bank" and statement.iban_mismatch:
+        raise HTTPException(422, "This transaction is from an IBAN-mismatched statement and is excluded from account matching.")
 
     amt_cents = _cents(payload.matched_amount, "matched amount") if payload.matched_amount else min(int(tx.amount_out_cents), int(doc.amount_cents))
     if amt_cents <= 0:
@@ -1180,6 +1364,14 @@ def decide_suggested_match(
         raise HTTPException(400, "Decision must be 'confirm' or 'reject'.")
     if m.status != "suggested":
         raise HTTPException(409, f"This match is already {m.status}.")
+    tx = db.get(MoneyTransaction, m.transaction_id)
+    statement = db.get(MoneyStatement, tx.statement_id) if tx else None
+    if dec == "confirm" and (
+        not tx
+        or tx.amount_out_cents <= 0
+        or (statement and statement.type == "bank" and statement.iban_mismatch)
+    ):
+        raise HTTPException(422, "This suggested match cannot be applied to an excluded or non-expense transaction.")
     before = {"status": m.status}
     m.status = "confirmed" if dec == "confirm" else "rejected"
     m.matched_by = "admin"
@@ -1195,9 +1387,7 @@ def decide_suggested_match(
         after={"status": m.status},
     ))
     db.commit()
-    tx = db.get(MoneyTransaction, m.transaction_id)
-    stmt = db.get(MoneyStatement, tx.statement_id) if tx else None
-    run_reconciliation_checks(db, m.client_id, month=stmt.month if stmt else None)
+    run_reconciliation_checks(db, m.client_id, month=statement.month if statement else None)
     return {"ok": True, "status": m.status}
 
 
@@ -1224,19 +1414,24 @@ def request_missing_document(
         # the button says "Request corrected statement", so do not ask for receipts
         msg = payload.note.strip() or f"Please upload a corrected statement. {alert.message}"
     else:
-        q = db.query(MoneyTransaction).filter(
+        q = db.query(MoneyTransaction).join(
+            MoneyStatement,
+            and_(
+                MoneyTransaction.statement_id == MoneyStatement.id,
+                MoneyTransaction.client_id == MoneyStatement.client_id,
+            ),
+        ).filter(
             MoneyTransaction.client_id == alert.client_id,
             MoneyTransaction.amount_out_cents > 0,
             MoneyTransaction.status.in_(["unmatched", "partial"]),
+            MoneyStatement.iban_mismatch.is_(False),
         )
         if alert.transaction_id:
             q = q.filter(MoneyTransaction.id == alert.transaction_id)
         elif alert.statement_id:
             q = q.filter(MoneyTransaction.statement_id == alert.statement_id)
         elif alert.month:
-            q = q.join(MoneyStatement, MoneyTransaction.statement_id == MoneyStatement.id).filter(
-                MoneyStatement.month == alert.month
-            )
+            q = q.filter(MoneyStatement.month == alert.month)
         count = q.count()
         rows = q.order_by(MoneyTransaction.date.desc()).limit(10).all()
         msg = payload.note.strip() or (
@@ -1278,7 +1473,20 @@ def bulk_request_missing_documents(
     ).all()
     if not txs:
         raise HTTPException(404, "No matching transactions selected.")
-    outstanding = [t for t in txs if int(t.amount_out_cents) - int(t.explained_amount_cents) > 0]
+    stmt_ids = {t.statement_id for t in txs}
+    statements = {
+        stmt.id: stmt
+        for stmt in db.query(MoneyStatement).filter(MoneyStatement.id.in_(stmt_ids)).all()
+    }
+    outstanding = []
+    for tx in txs:
+        stmt = statements.get(tx.statement_id)
+        if (
+            int(tx.amount_out_cents) > 0
+            and int(tx.amount_out_cents) - int(tx.explained_amount_cents) > 0
+            and not (stmt and stmt.type == "bank" and stmt.iban_mismatch)
+        ):
+            outstanding.append(tx)
     if not outstanding:
         raise HTTPException(409, "All selected transactions already have receipts or explanations.")
     outstanding.sort(key=lambda t: t.date, reverse=True)

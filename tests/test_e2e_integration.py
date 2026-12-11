@@ -10,6 +10,8 @@ Covers:
 
 import io
 import unittest
+import uuid
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 from main import app
 
@@ -75,7 +77,7 @@ class TestFinTaxE2EIntegration(unittest.TestCase):
         print("PASS: test_02_client_crud_lifecycle (Create, Read, Update, Delete verified)")
 
     def test_03_file_upload_streaming_and_delete(self):
-        """Test file upload (<30ms local storage), content streaming, and clean deletion."""
+        """Test Drive upload, database persistence, content streaming, and clean deletion."""
         sample_pdf = (
             b"%PDF-1.4\n"
             b"Rechnungsaussteller: Office Supplies Berlin GmbH\n"
@@ -94,25 +96,33 @@ class TestFinTaxE2EIntegration(unittest.TestCase):
             "document_type": "Purchase Invoice",
             "uploaded_by": "test_runner",
         }
-        res_upload = self.client.post("/api/files/upload", data=data, files=files)
-        self.assertIn(res_upload.status_code, [200, 201])
-        uploaded = res_upload.json()
-        file_id = uploaded["id"]
-        self.assertEqual(uploaded["filename"], "Office_Supplies_Invoice.pdf")
-        self.assertEqual(uploaded["category"], "Accounting")
+        with (
+            patch("app.drive_service.drive.ensure_path", return_value="test-drive-folder"),
+            patch("app.drive_service.drive.upload", return_value=f"test-drive-{uuid.uuid4()}"),
+            patch("app.api.drive.stream", return_value=iter([sample_pdf])),
+            patch("app.api.drive.trash"),
+            patch("app.api.drive.is_file_active", return_value=True),
+            patch("app.services.paddle_ocr_service.extract_with_paddle_ocr", return_value=None),
+        ):
+            res_upload = self.client.post("/api/files/upload", data=data, files=files)
+            self.assertIn(res_upload.status_code, [200, 201])
+            uploaded = res_upload.json()
+            file_id = uploaded["id"]
+            self.assertEqual(uploaded["filename"], "Office_Supplies_Invoice.pdf")
+            self.assertEqual(uploaded["category"], "Accounting")
 
-        # Stream content back via /api/files/{file_id}/content
-        res_content = self.client.get(f"/api/files/{file_id}/content")
-        self.assertEqual(res_content.status_code, 200)
-        self.assertGreaterEqual(len(res_content.content), len(sample_pdf))
+            # Stream content back via /api/files/{file_id}/content
+            res_content = self.client.get(f"/api/files/{file_id}/content")
+            self.assertEqual(res_content.status_code, 200)
+            self.assertGreaterEqual(len(res_content.content), len(sample_pdf))
 
-        # Delete file via DELETE /api/files/{file_id}
-        res_del = self.client.delete(f"/api/files/{file_id}")
-        self.assertEqual(res_del.status_code, 204)
+            # Delete file via DELETE /api/files/{file_id}
+            res_del = self.client.delete(f"/api/files/{file_id}")
+            self.assertEqual(res_del.status_code, 204)
 
-        # Confirm 404 after deletion
-        res_after = self.client.get(f"/api/files/{file_id}")
-        self.assertEqual(res_after.status_code, 404)
+            # Confirm 404 after deletion
+            res_after = self.client.get(f"/api/files/{file_id}")
+            self.assertEqual(res_after.status_code, 404)
         print("PASS: test_03_file_upload_streaming_and_delete (Upload, stream, delete verified)")
 
     def test_04_paddle_ocr_skr03_tax_parsing(self):
