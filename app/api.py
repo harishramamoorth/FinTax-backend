@@ -246,6 +246,22 @@ def upload_file(
         month = month or now.month
         path_parts = ["clientauth", client_folder, str(year), category.value, f"{month:02d}"]
 
+    existing_dup = (
+        db.query(DriveFile)
+        .filter(
+            DriveFile.client_folder == client_folder,
+            DriveFile.filename == filename,
+            DriveFile.size_bytes == size,
+            DriveFile.is_deleted.is_(False),
+        )
+        .first()
+    )
+    if existing_dup is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate file blocked: '{filename}' has already been uploaded.",
+        )
+
     file_uuid = uuid.uuid4()
     try:
         from .drive_service import drive
