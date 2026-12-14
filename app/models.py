@@ -425,6 +425,7 @@ class MoneyAccount(Base):
     cash_method: Mapped[str] = mapped_column(String(120), default="")
     custodian: Mapped[str] = mapped_column(String(120), default="")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    needs_admin_check: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

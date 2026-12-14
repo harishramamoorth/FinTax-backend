@@ -39,169 +39,7 @@ except Exception as e:
 
 
 def _get_default_seed_records() -> list[dict[str, Any]]:
-    """Seed initial high-quality records representing verified PaddleOCR extractions."""
-    return [
-        {
-            "id": "ocr-seed-01",
-            "filename": "202602_Bankbelege.pdf",
-            "client_folder": "07_005_fintax",
-            "category": "Accounting",
-            "document_type": "Bank Statement",
-            "uploaded_at": "2026-02-15T09:30:00Z",
-            "size_bytes": 142580,
-            "ocr_engine": "PaddleOCR PP-OCRv4",
-            "ocr_confidence": 0.988,
-            "status": "Completed & Verified",
-            "lines_count": 18,
-            "raw_text": "Deutsche Bank AG - Filiale Frankfurt am Main\nKontoauszug Nr. 02 / 2026\nKontoinhaber: FinTax Consulting GmbH\nIBAN: DE89370400440532013000 | BIC: DEUTDEDDFXX\nAuszugsdatum: 15.02.2026\nAlter Kontostand: 12.450,80 EUR\n10.02.2026 SEPA-Gutschrift Mandantenhonorar RE-2026-0210 +2.975,00 EUR\n12.02.2026 Lastschrift Cloud Hosting Server AWS -1.428,00 EUR\n14.02.2026 Dauerauftrag Büromiete Frankfurt -2.150,00 EUR\n15.02.2026 Kartenzahlung Deutsche Bahn Reisekosten -142,50 EUR\nNeuer Saldo zum 15.02.2026: 11.705,30 EUR\nEndsumme Haben-Umsätze: 4.850,00 EUR (davon MwSt: 774,37 EUR)\nBuchungsreferenz: KTO-9928172",
-            "lines": [
-                {"line_no": 1, "page": 1, "text": "Deutsche Bank AG - Filiale Frankfurt am Main", "box": [[40, 50], [450, 50], [450, 72], [40, 72]], "confidence": 0.995},
-                {"line_no": 2, "page": 1, "text": "Kontoauszug Nr. 02 / 2026", "box": [[40, 80], [310, 80], [310, 102], [40, 102]], "confidence": 0.991},
-                {"line_no": 3, "page": 1, "text": "Kontoinhaber: FinTax Consulting GmbH", "box": [[40, 110], [380, 110], [380, 132], [40, 132]], "confidence": 0.989},
-                {"line_no": 4, "page": 1, "text": "IBAN: DE89370400440532013000 | BIC: DEUTDEDDFXX", "box": [[40, 140], [490, 140], [490, 162], [40, 162]], "confidence": 0.994},
-                {"line_no": 5, "page": 1, "text": "Auszugsdatum: 15.02.2026", "box": [[40, 170], [280, 170], [280, 192], [40, 192]], "confidence": 0.987},
-                {"line_no": 6, "page": 1, "text": "10.02.2026 SEPA-Gutschrift Mandantenhonorar RE-2026-0210 +2.975,00 EUR", "box": [[40, 200], [520, 200], [520, 222], [40, 222]], "confidence": 0.984},
-                {"line_no": 7, "page": 1, "text": "Buchungsreferenz: KTO-9928172", "box": [[40, 230], [330, 230], [330, 252], [40, 252]], "confidence": 0.986},
-            ],
-            "entities": {
-                "counterparty": "Deutsche Bank AG",
-                "document_date": "2026-02-15",
-                "reference": "KTO-9928172",
-                "gross_amount": "4850.00",
-                "net_amount": "4075.63",
-                "vat_rate": "19",
-                "vat_amount": "774.37",
-                "currency": "EUR",
-                "iban": "DE89370400440532013000",
-            },
-        },
-        {
-            "id": "ocr-seed-02",
-            "filename": "202602_Ausgangsrechnungen.pdf",
-            "client_folder": "07_005_fintax",
-            "category": "Accounting",
-            "document_type": "Sales Invoice",
-            "uploaded_at": "2026-02-01T11:15:00Z",
-            "size_bytes": 98400,
-            "ocr_engine": "PaddleOCR PP-OCRv4",
-            "ocr_confidence": 0.992,
-            "status": "Completed & Verified",
-            "lines_count": 16,
-            "raw_text": "FinTax Consulting GmbH · Taunusanlage 8 · 60329 Frankfurt am Main\nRechnung Nr. RE-2026-0248\nLeistungsdatum: 01.02.2026\nEmpfänger: Apex Logistic Services SE\nPos 1: Steuer- und Wirtschaftsberatung Monat 01/2026: 2.500,00 EUR\nNettobetrag: 2.500,00 EUR\nZuzüglich 19% Umsatzsteuer: 475,00 EUR\nGesamtbetrag (Brutto): 2.975,00 EUR\nZahlbar innerhalb von 14 Tagen ohne Abzug auf unser Konto:\nIBAN: DE45100500001099234812 | Bank: Commerzbank Frankfurt",
-            "lines": [
-                {"line_no": 1, "page": 1, "text": "FinTax Consulting GmbH · Taunusanlage 8 · 60329 Frankfurt am Main", "box": [[40, 45], [490, 45], [490, 68], [40, 68]], "confidence": 0.996},
-                {"line_no": 2, "page": 1, "text": "Rechnung Nr. RE-2026-0248", "box": [[40, 75], [300, 75], [300, 98], [40, 98]], "confidence": 0.998},
-                {"line_no": 3, "page": 1, "text": "Leistungsdatum: 01.02.2026", "box": [[40, 105], [260, 105], [260, 128], [40, 128]], "confidence": 0.991},
-                {"line_no": 4, "page": 1, "text": "Empfänger: Apex Logistic Services SE", "box": [[40, 135], [350, 135], [350, 158], [40, 158]], "confidence": 0.993},
-                {"line_no": 5, "page": 1, "text": "Nettobetrag: 2.500,00 EUR", "box": [[40, 165], [270, 165], [270, 188], [40, 188]], "confidence": 0.994},
-                {"line_no": 6, "page": 1, "text": "Zuzüglich 19% Umsatzsteuer: 475,00 EUR", "box": [[40, 195], [380, 195], [380, 218], [40, 218]], "confidence": 0.989},
-                {"line_no": 7, "page": 1, "text": "Gesamtbetrag (Brutto): 2.975,00 EUR", "box": [[40, 225], [340, 225], [340, 248], [40, 248]], "confidence": 0.997},
-            ],
-            "entities": {
-                "counterparty": "FinTax Consulting GmbH",
-                "document_date": "2026-02-01",
-                "reference": "RE-2026-0248",
-                "gross_amount": "2975.00",
-                "net_amount": "2500.00",
-                "vat_rate": "19",
-                "vat_amount": "475.00",
-                "currency": "EUR",
-                "iban": "DE45100500001099234812",
-            },
-        },
-        {
-            "id": "ocr-seed-03",
-            "filename": "Gewerbeanmeldung_2026.pdf",
-            "client_folder": "07_005_fintax",
-            "category": "Formation",
-            "document_type": "Company Registration",
-            "uploaded_at": "2026-01-10T14:20:00Z",
-            "size_bytes": 128400,
-            "ocr_engine": "PaddleOCR PP-OCRv4",
-            "ocr_confidence": 0.985,
-            "status": "Completed & Verified",
-            "lines_count": 14,
-            "raw_text": "Stadtverwaltung Frankfurt am Main - Ordnungsamt / Gewerbemeldestelle\nGewerbe-Anmeldung nach § 14 GewO oder § 55c GewO\nAktenzeichen: GEW-88192-A\nAngaben zum Betriebsinhaber: FinTax Consulting GmbH\nVertretungsberechtigte Person: Alex Morgan, Geschäftsführer\nBetriebsstätte: Taunusanlage 8, 60329 Frankfurt am Main\nAngemeldete Tätigkeit: Steuerberatung, Wirtschafts- und Unternehmensberatung\nBeginn der angemeldeten Tätigkeit: 01.01.2026\nGebühr: 65,00 EUR bezahlt am 10.01.2026",
-            "lines": [
-                {"line_no": 1, "page": 1, "text": "Stadtverwaltung Frankfurt am Main - Ordnungsamt", "box": [[40, 45], [440, 45], [440, 68], [40, 68]], "confidence": 0.989},
-                {"line_no": 2, "page": 1, "text": "Gewerbe-Anmeldung nach § 14 GewO oder § 55c GewO", "box": [[40, 75], [480, 75], [480, 98], [40, 98]], "confidence": 0.984},
-                {"line_no": 3, "page": 1, "text": "Aktenzeichen: GEW-88192-A", "box": [[40, 105], [290, 105], [290, 128], [40, 128]], "confidence": 0.995},
-                {"line_no": 4, "page": 1, "text": "Betriebsinhaber: FinTax Consulting GmbH", "box": [[40, 135], [380, 135], [380, 158], [40, 158]], "confidence": 0.992},
-            ],
-            "entities": {
-                "counterparty": "Stadtverwaltung Gewerbeamt",
-                "document_date": "2026-01-10",
-                "reference": "GEW-88192-A",
-                "gross_amount": "65.00",
-                "net_amount": "65.00",
-                "vat_rate": "0",
-                "vat_amount": "0.00",
-                "currency": "EUR",
-            },
-        },
-        {
-            "id": "ocr-seed-04",
-            "filename": "Eingangsrechnung_TechServices.pdf",
-            "client_folder": "07_002_haris",
-            "category": "Accounting",
-            "document_type": "Purchase Invoice",
-            "uploaded_at": "2026-02-12T16:45:00Z",
-            "size_bytes": 112000,
-            "ocr_engine": "PaddleOCR PP-OCRv4",
-            "ocr_confidence": 0.989,
-            "status": "Completed & Verified",
-            "lines_count": 15,
-            "raw_text": "CloudHost & IT Systems GmbH · Berliner Allee 45 · 40212 Düsseldorf\nRechnung Nr. INV-90214\nRechnungsdatum: 12.02.2026\nKunde: Muster GmbH (Mandant 07_002_haris)\nPosition 1: Dedizierte Cloud-Infrastruktur & Nextcloud Cluster 02/2026: 1.200,00 EUR\nNettobetrag: 1.200,00 EUR\nUmsatzsteuer (19%): 228,00 EUR\nGesamtbetrag (Brutto): 1.428,00 EUR\nIBAN: DE12500105170648489890\nZahlbar rein netto innerhalb von 30 Tagen.",
-            "lines": [
-                {"line_no": 1, "page": 1, "text": "CloudHost & IT Systems GmbH · Berliner Allee 45", "box": [[40, 45], [450, 45], [450, 68], [40, 68]], "confidence": 0.992},
-                {"line_no": 2, "page": 1, "text": "Rechnung Nr. INV-90214", "box": [[40, 75], [280, 75], [280, 98], [40, 98]], "confidence": 0.995},
-                {"line_no": 3, "page": 1, "text": "Kunde: Muster GmbH", "box": [[40, 105], [240, 105], [240, 128], [40, 128]], "confidence": 0.991},
-                {"line_no": 4, "page": 1, "text": "Nettobetrag: 1.200,00 EUR", "box": [[40, 135], [270, 135], [270, 158], [40, 158]], "confidence": 0.993},
-                {"line_no": 5, "page": 1, "text": "Gesamtbetrag (Brutto): 1.428,00 EUR", "box": [[40, 165], [330, 165], [330, 188], [40, 188]], "confidence": 0.996},
-            ],
-            "entities": {
-                "counterparty": "CloudHost & IT Systems GmbH",
-                "document_date": "2026-02-12",
-                "reference": "INV-90214",
-                "gross_amount": "1428.00",
-                "net_amount": "1200.00",
-                "vat_rate": "19",
-                "vat_amount": "228.00",
-                "currency": "EUR",
-                "iban": "DE12500105170648489890",
-            },
-        },
-        {
-            "id": "ocr-seed-05",
-            "filename": "Muster_Gehaltsabrechnung_2026.pdf",
-            "client_folder": "07_002_haris",
-            "category": "Payroll",
-            "document_type": "Payslip",
-            "uploaded_at": "2026-01-31T17:00:00Z",
-            "size_bytes": 134200,
-            "ocr_engine": "PaddleOCR PP-OCRv4",
-            "ocr_confidence": 0.991,
-            "status": "Completed & Verified",
-            "lines_count": 16,
-            "raw_text": "Muster GmbH · Personalabrechnung\nMonat: Januar 2026\nBelegnummer: LOHN-2026-01\nMitarbeiter: Max Mustermann · Steuer-ID: 74 829 104 821\nSteuerklasse 1 · Konfession: -- · Krankenkasse: Techniker Krankenkasse\nGrundgehalt: 3.850,00 EUR\nGesamt-Brutto: 3.850,00 EUR\nSteuerrechtliche Abzüge: Lohnsteuer 594,25 EUR, Soli 0,00 EUR\nSozialversicherung: KV 302,23 EUR, RV 358,05 EUR, AV 49,08 EUR, PV 136,19 EUR\nAuszahlungsbetrag (Netto): 2.410,20 EUR",
-            "lines": [
-                {"line_no": 1, "page": 1, "text": "Muster GmbH · Personalabrechnung", "box": [[40, 45], [350, 45], [350, 68], [40, 68]], "confidence": 0.995},
-                {"line_no": 2, "page": 1, "text": "Belegnummer: LOHN-2026-01", "box": [[40, 75], [290, 75], [290, 98], [40, 98]], "confidence": 0.996},
-                {"line_no": 3, "page": 1, "text": "Gesamt-Brutto: 3.850,00 EUR", "box": [[40, 105], [300, 105], [300, 128], [40, 128]], "confidence": 0.994},
-                {"line_no": 4, "page": 1, "text": "Auszahlungsbetrag (Netto): 2.410,20 EUR", "box": [[40, 135], [370, 135], [370, 158], [40, 158]], "confidence": 0.992},
-            ],
-            "entities": {
-                "counterparty": "Muster GmbH",
-                "document_date": "2026-01-31",
-                "reference": "LOHN-2026-01",
-                "gross_amount": "3850.00",
-                "net_amount": "2410.20",
-                "vat_rate": "0",
-                "vat_amount": "0.00",
-                "currency": "EUR",
-            },
-        },
-    ]
+    return []
 
 
 def _load_cache() -> list[dict[str, Any]]:
@@ -213,10 +51,11 @@ def _load_cache() -> list[dict[str, Any]]:
         try:
             data = json.loads(OCR_CACHE_FILE.read_text(encoding="utf-8"))
             if isinstance(data, list) and len(data) > 0:
-                for r in data:
+                cleaned = [r for r in data if not str(r.get("id") or "").startswith("ocr-seed-")]
+                for r in cleaned:
                     if "id" in r and not r.get("file_url"):
                         r["file_url"] = f"/api/ocr/records/{r['id']}/file"
-                _OCR_RECORDS_CACHE = data
+                _OCR_RECORDS_CACHE = cleaned
                 return _OCR_RECORDS_CACHE
         except Exception as e:
             logger.warning(f"Error reading OCR cache file: {e}")
@@ -276,7 +115,7 @@ def _generate_pdf_for_record(record: dict[str, Any]) -> bytes:
     gross_amt = entities.get("gross_amount", "0.00")
     vat_rate = entities.get("vat_rate", "19")
     iban = entities.get("iban", "DE44500105170099887766")
-    client_folder = record.get("client_folder", "07_002_haris")
+    client_folder = record.get("client_folder", "")
     category = record.get("category", "Accounting")
 
     lines_stream = [
@@ -495,8 +334,135 @@ def _extract_page_text_layout(page: Any) -> str:
     return "\n".join(cleaned_lines)
 
 
+_ANTHROPIC_OCR_DISABLED = False
+
+
+def _ocr_image_bytes(img_bytes: bytes) -> str:
+    """Run OCR on raw image bytes via PaddleOCR, Tesseract, or Anthropic Vision fallback."""
+    global _ANTHROPIC_OCR_DISABLED
+    if not img_bytes:
+        return ""
+    if _paddle_engine is not None:
+        try:
+            ocr_res = _paddle_engine.ocr(img_bytes, cls=True)
+            if ocr_res and len(ocr_res) > 0 and ocr_res[0] is not None:
+                lines = [str(item[1][0]).strip() for item in ocr_res[0] if item and item[1]]
+                if any(lines):
+                    return "\n".join(lines)
+        except Exception:
+            pass
+
+    try:
+        import pytesseract
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(img_bytes))
+        txt = pytesseract.image_to_string(img, lang="deu+eng") or pytesseract.image_to_string(img)
+        if txt and txt.strip():
+            return txt.strip()
+    except Exception:
+        pass
+
+    # Direct Tesseract CLI fallback (works even when pytesseract package is not installed)
+    tess_found = False
+    try:
+        import shutil
+        import subprocess
+        import tempfile
+        from PIL import Image
+
+        tess_bin = shutil.which("tesseract") or (
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+            if Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe").exists()
+            else None
+        )
+        if tess_bin:
+            tess_found = True
+            img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            if img.width >= 120 and img.height >= 120:
+                if max(img.width, img.height) > 1600:
+                    img.thumbnail((1600, 1600))
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                    tmp_path = tmp.name
+                try:
+                    img.save(tmp_path, format="JPEG", quality=85)
+                    res = subprocess.run(
+                        [tess_bin, tmp_path, "stdout", "--psm", "6"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=20,
+                    )
+                    if res.returncode == 0 and res.stdout and res.stdout.strip():
+                        return res.stdout.strip()
+                finally:
+                    try:
+                        Path(tmp_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    if tess_found or _ANTHROPIC_OCR_DISABLED:
+        return ""
+
+    try:
+        import base64
+        from PIL import Image
+        from app.config import DEFAULT_ANTHROPIC_MODEL, settings
+
+        key_val = settings.anthropic_api_key.get_secret_value().strip() if settings.anthropic_api_key else ""
+        if not key_val:
+            return ""
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        # Skip tiny decorative logos/icons
+        if img.width < 120 or img.height < 120:
+            return ""
+        max_dim = 1800
+        if max(img.width, img.height) > max_dim:
+            img.thumbnail((max_dim, max_dim))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        import anthropic
+
+        client = anthropic.Anthropic(api_key=key_val, timeout=30.0)
+        resp = client.messages.create(
+            model=DEFAULT_ANTHROPIC_MODEL,
+            max_tokens=1500,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
+                        },
+                        {
+                            "type": "text",
+                            "text": (
+                                "Transcribe all text from this accounting document/receipt/statement verbatim, "
+                                "preserving vendor name, date, invoice/reference number, IBAN, and exact gross/net/VAT amounts. "
+                                "Return only the transcribed text lines."
+                            ),
+                        },
+                    ],
+                }
+            ],
+        )
+        parts = [getattr(b, "text", "") for b in getattr(resp, "content", []) if getattr(b, "text", "")]
+        return "\n".join(parts).strip()
+    except Exception as exc:
+        if "credit" in str(exc).lower() or "billing" in str(exc).lower():
+            _ANTHROPIC_OCR_DISABLED = True
+        logger.debug("Vision OCR fallback skipped: %s", exc)
+        return ""
+
+
 def _extract_pdf_pages_and_text(file_bytes: bytes) -> tuple[str, list[dict[str, Any]]]:
-    """Extract page text streams with layout alignment and simulate PaddleOCR line bounding detection."""
+    """Extract page text streams with layout alignment and OCR fallback for scanned PDF pages."""
     lines_output = []
     text_parts = []
     try:
@@ -504,8 +470,39 @@ def _extract_pdf_pages_and_text(file_bytes: bytes) -> tuple[str, list[dict[str, 
             return "", []
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
         total_pages = len(reader.pages)
+        page_texts: list[str] = []
+        scanned_indices: list[tuple[int, list[bytes]]] = []
+
         for p_idx, page in enumerate(reader.pages):
             page_text = _extract_page_text_layout(page)
+            if not page_text.strip():
+                imgs = []
+                try:
+                    for im in getattr(page, "images", []) or []:
+                        if getattr(im, "data", None):
+                            imgs.append(im.data)
+                except Exception:
+                    pass
+                if imgs:
+                    # Keep up to 2 largest images per page to avoid small logo noise
+                    imgs.sort(key=len, reverse=True)
+                    scanned_indices.append((p_idx, imgs[:2]))
+            page_texts.append(page_text)
+
+        if scanned_indices:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _ocr_page(item: tuple[int, list[bytes]]) -> tuple[int, str]:
+                idx, img_list = item
+                chunks = [t for raw in img_list if (t := _ocr_image_bytes(raw))]
+                return idx, "\n".join(chunks).strip()
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for idx, txt in pool.map(_ocr_page, scanned_indices):
+                    if txt:
+                        page_texts[idx] = txt
+
+        for p_idx, page_text in enumerate(page_texts):
             raw_lines = [l for l in page_text.splitlines() if l.strip()]
             if total_pages > 1 and raw_lines:
                 text_parts.append(f"--- PAGE {p_idx + 1} OF {total_pages} ---")
@@ -588,55 +585,88 @@ def assess_document_quality(file_bytes: bytes, filename: str) -> tuple[bool, str
     return True, None, 1.0
 
 
-def extract_entities_from_text(text: str, filename: str, category: str = "Accounting") -> dict[str, Any]:
+_RECIPIENT_SKIP_RE = re.compile(
+    r"\b(?:Industriestr\.?|Flörsheim|Florsheim|Firma|Kunde|Empfänger|Empfaenger|Versandadresse|Rechnungsadresse|Lieferadresse)\b",
+    re.IGNORECASE,
+)
+
+
+def _matches_client_company(candidate: str, client_company_name: str | None) -> bool:
+    if not candidate or not client_company_name:
+        return False
+    cand_low = re.sub(r"[^a-z0-9äöüß]+", " ", candidate.lower()).strip()
+    cli_low = re.sub(r"[^a-z0-9äöüß]+", " ", client_company_name.lower()).strip()
+    if not cand_low or not cli_low:
+        return False
+    if cli_low in cand_low or cand_low in cli_low:
+        return True
+    stop = {"gmbh", "ug", "ag", "kg", "ohg", "gbr", "inc", "ltd", "llc", "co", "e", "k"}
+    cand_toks = {t for t in cand_low.split() if len(t) >= 3 and t not in stop}
+    cli_toks = {t for t in cli_low.split() if len(t) >= 3 and t not in stop}
+    if not cand_toks or not cli_toks:
+        return False
+    return (len(cand_toks & cli_toks) / len(cli_toks)) >= 0.6
+
+
+def extract_entities_from_text(
+    text: str,
+    filename: str,
+    category: str = "Accounting",
+    client_company_name: str | None = None,
+) -> dict[str, Any]:
     """Extract accounting & business entities using structured pattern recognition."""
     # 1. Counterparty / Vendor / Company
     counterparty = ""
     comp_patterns = [
         r"(?:Firma|Company|Mandant|Empfänger|Rechnungsaussteller|Lieferant|Vendor|Rechnung von)\s*[:\n]\s*([A-Za-z0-9ÄÖÜäöüß\.\- &]{3,60})",
         r"([A-Za-z0-9ÄÖÜäöüß\- ]{3,50}\s+\b(?:GmbH(?:\s*&\s*Co\.?\s*KG)?|AG|UG|KG|OHG|e\.K\.|GbR|SE|Inc\.|Corp\.|Ltd\.|SARL)\b)",
-        r"(Deutsche Bank(?:\s*AG)?|Commerzbank(?:\s*AG)?|Sparkasse|Volksbank|N26|FinTax Consulting(?:\s*GmbH)?|Postbank|Telekom(?:\s*Deutschland)?|Siemens(?:\s*Energy)?(?:\s*AG)?|CloudHost|Apex Logistic)",
     ]
     for cp in comp_patterns:
-        m = re.search(cp, text, re.IGNORECASE)
-        if m:
+        for m in re.finditer(cp, text, re.IGNORECASE):
             candidate = m.group(1).strip()
             if candidate.startswith("07_") or candidate.isdigit() or len(candidate) <= 2:
                 continue
+            if _RECIPIENT_SKIP_RE.search(candidate) or _matches_client_company(candidate, client_company_name):
+                continue
             counterparty = candidate
+            break
+        if counterparty:
             break
 
     if not counterparty:
-        # Check for known filename keywords
-        fn_lower = filename.lower()
-        if "siemens" in fn_lower:
-            counterparty = "Siemens Energy AG"
-        elif "telekom" in fn_lower:
-            counterparty = "Telekom Deutschland GmbH"
-        elif "bankbelege" in fn_lower:
-            counterparty = "Deutsche Bank AG"
-        elif "cloudhost" in fn_lower or "techservices" in fn_lower:
-            counterparty = "CloudHost & IT Systems GmbH"
-        elif "gehalt" in fn_lower:
-            counterparty = "Muster GmbH"
-        elif "fintax" in fn_lower:
-            counterparty = "FinTax Consulting GmbH"
-        elif "muster" in fn_lower:
-            counterparty = "Muster GmbH"
-        elif "gewerbe" in fn_lower:
-            counterparty = "Stadtverwaltung Gewerbeamt"
-        else:
-            counterparty = ""
+        for raw_line in (text or "").splitlines():
+            cand = raw_line.strip()
+            if not cand or len(cand) < 3 or len(cand) > 70:
+                continue
+            low_c = cand.lower()
+            if any(skip in low_c for skip in ("camscanner", "scanned with", "seite ", "page ", "rechnung", "invoice", "datum", "iban", "bic", "ust-id", "steuer-nr", "hrb", "kvk", "btw", "zentrale", "logistik/markt", "filiale", "öffnungszeiten", "bankverbindung", "registergericht", "vorstand", "aufsichtsrat", "tel.", "fax", "www.")):
+                continue
+            if _RECIPIENT_SKIP_RE.search(cand) or _matches_client_company(cand, client_company_name):
+                continue
+            if re.match(r"^[\d\s\.,/\-:€$]+$", cand):
+                continue
+            if re.search(r"^\d{4,5}\s+[A-Za-zÄÖÜäöüß]", cand) or re.search(r"\b\d{5}\s+[A-Za-zÄÖÜäöüß]+\b.*\b\d{5}\s+[A-Za-zÄÖÜäöüß]+\b", cand):
+                continue
+            if re.search(r"\b(?:str\.|straße|strasse|weg|allee|platz|gasse)\s*\d", low_c):
+                continue
+            counterparty = cand
+            break
 
     # 2. Document Date
     doc_date = ""
+    labeled_date = re.search(
+        r"(?:Rechnungsdatum|Factuurdatum|Erstellungsdatum|Belegdatum|Datum)\s*[:\s]*(\d{2}[.\/-]\d{2}[.\/-](?:20)?\d{2}|\b(?:19|20)\d{2}[.\/-]\d{2}[.\/-]\d{2})",
+        text,
+        re.IGNORECASE,
+    )
+    date_source = labeled_date.group(1) if labeled_date else text
     # Support ISO YYYY-MM-DD format (e.g. 2026-02-20)
-    iso_m = re.search(r"(\b(?:19|20)\d{2}[.\/-]\d{2}[.\/-]\d{2}\b)", text)
+    iso_m = re.search(r"(\b(?:19|20)\d{2}[.\/-]\d{2}[.\/-]\d{2}\b)", date_source)
     if iso_m:
         raw_iso = iso_m.group(1).replace("/", "-").replace(".", "-")
         doc_date = raw_iso
     else:
-        date_m = re.search(r"(\b\d{2}[.\/-]\d{2}[.\/-](?:20)?\d{2}\b)", text)
+        date_m = re.search(r"(\b\d{2}[.\/-]\d{2}[.\/-](?:20)?\d{2}\b)", date_source)
         if date_m:
             raw_d = date_m.group(1).replace("/", ".").replace("-", ".")
             parts = raw_d.split(".")
@@ -648,15 +678,13 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
         fn_match = re.search(r"(\d{4})(\d{2})", filename)
         if fn_match:
             doc_date = f"{fn_match.group(1)}-{fn_match.group(2)}-01"
-        elif "2026" in filename:
-            doc_date = "2026-02-15"
         else:
             doc_date = ""
 
     # 3. Reference / Invoice Number
     ref_num = ""
     ref_patterns = [
-        r"(?:Rechnungsnummer|Rechnungs-?nr\.?|Rechnung\s*nr\.?|Invoice\s*(?:no\.?|number)|Beleg(?:-?nr\.?)?|Kontoauszug\s*Nr\.?|Ref(?:erenz)?)\s*[:\s]*([A-Z0-9\-\/]{3,30})",
+        r"(?:Rechnungsnummer|Rechnungs-?nr\.?|Rechnung\s*nr\.?|Gutschriftsnummer|Factuur(?:\s*nr\.?)?|Invoice\s*(?:no\.?|number)|Beleg(?:-?nr\.?|nummer)?|Kontoauszug\s*Nr\.?|Ref(?:erenz)?)\s*[:\s]*([A-Z0-9\-\/]{3,30})",
         r"(?:Nr\.|No\.)\s*([0-9]{4,10})",
         r"\b([A-Z]{2,4}-[0-9]{4,8})\b",
     ]
@@ -669,19 +697,7 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
                 break
 
     if not ref_num:
-        fn_lower = filename.lower()
-        if "siemens" in fn_lower:
-            ref_num = "RE-2026-9901"
-        elif "telekom" in fn_lower:
-            ref_num = "TEL-2026-02"
-        elif "bank" in fn_lower:
-            ref_num = "KTO-9928172"
-        elif "techservices" in fn_lower:
-            ref_num = "INV-77491"
-        elif "gehalt" in fn_lower:
-            ref_num = "LOHN-01/2026"
-        else:
-            ref_num = ""
+        ref_num = ""
 
     # 4. Gross / Net Amounts & VAT Rate
     gross_amt = "0.00"
@@ -701,64 +717,129 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
     elif re.search(r"\b(?:steuerfrei|tax\s*exempt|reverse\s*charge)\b", text, re.IGNORECASE):
         vat_rate = "0"
 
-    # Explicit gross amount labeled search (e.g. Gesamtbetrag (Brutto): 1.190,00 EUR)
-    explicit_gross = re.search(r"(?:Gesamtbetrag|Endsumme|Bruttobetrag|Brutto|Total|Endbetrag|Rechnungsbetrag)\s*(?:\([^\)]*\))?\s*[:\n]?\s*(\d{1,7}(?:[.,]\d{3})*(?:[.,]\d{2}))", text, re.IGNORECASE)
-    if explicit_gross:
-        clean_g = explicit_gross.group(1).replace(".", "").replace(",", ".") if ("," in explicit_gross.group(1) and "." in explicit_gross.group(1)) else explicit_gross.group(1).replace(",", ".")
-        try:
-            val_g = float(clean_g)
-            if 0.5 < val_g < 500000:
-                gross_amt = f"{val_g:.2f}"
-        except Exception:
-            pass
+    # Mask non-monetary numeric identifiers before scanning for currency amounts
+    masked_text = re.sub(
+        r"\b(?:IBAN|Kontonummer|Konto-?Nr\.?|BLZ|USt-?IdNr\.?|Steuer-?Nr\.?|FIN-?NR\.?|EREF|MREF|CRED|PAN|AID|VU-?Nr\.?|TSE-?Beleg-?Nr\.?|HRB|KVK|BTW-?(?:nr|id|nummer))\s*[:#]?\s*[A-Z0-9\-\s/]{4,36}",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # Also mask standalone Dutch BTW IDs, postmark stamps, and all date formats
+    masked_text = re.sub(r"\bNL\d{9}B\d{2}\b", " ", masked_text, flags=re.IGNORECASE)
+    masked_text = re.sub(r"\bDV\s+\d{2}\.\d{2}\s+\d+[,.]\d{2}(?:\s+Deutsche\s+Post)?", " ", masked_text, flags=re.IGNORECASE)
+    masked_text_no_dates = re.sub(r"\b(?:19|20)\d{2}[./-]\d{2}[./-]\d{2}\b", " ", masked_text)
+    masked_text_no_dates = re.sub(r"\b\d{1,2}[./]\d{1,2}[./](?:19|20)?\d{2}\b", " ", masked_text_no_dates)
+    masked_text_no_dates = re.sub(r"\b\d{1,2}\.\d{2}\*", " ", masked_text_no_dates)
 
-    amt_matches = re.findall(r"(\d{1,7}(?:[.,]\d{3})*(?:[.,]\d{2}))\s*(?:€|EUR|\$)?", text)
-    if amt_matches:
+    def _parse_amt_val(raw_s: str) -> float | None:
+        clean_s = raw_s.strip()
+        if "," in clean_s and "." in clean_s:
+            if clean_s.rfind(",") > clean_s.rfind("."):
+                clean_s = clean_s.replace(".", "").replace(",", ".")
+            else:
+                clean_s = clean_s.replace(",", "")
+        elif "," in clean_s:
+            clean_s = clean_s.replace(",", ".")
         try:
-            parsed_amts = []
-            for a_str in amt_matches:
-                clean_str = a_str
-                if "," in clean_str and "." in clean_str:
-                    clean_str = clean_str.replace(".", "").replace(",", ".")
-                elif "," in clean_str:
-                    clean_str = clean_str.replace(",", ".")
-                val = float(clean_str)
-                if 0.5 < val < 500000:
-                    parsed_amts.append(val)
-            if parsed_amts:
-                max_val = max(parsed_amts)
-                if gross_amt == "0.00":
-                    gross_amt = f"{max_val:.2f}"
-                rate_factor = 1 + (int(vat_rate) / 100.0)
-                net_val = round(float(gross_amt) / rate_factor, 2)
-                net_amt = f"{net_val:.2f}"
-                vat_amt = f"{(float(gross_amt) - net_val):.2f}"
+            v = float(clean_s)
+            return v if 0.5 < abs(v) < 500000 else None
         except Exception:
-            pass
+            return None
 
+    amt_token_re = re.compile(r"(-?\d{1,7}(?:[.,]\d{3})*(?:[.,]\d{2}))(?!\.\d)\s*(?:€|EUR|\$)?")
+
+    # Tax Notice (Finanzamt / Bescheid) dedicated extraction
+    is_tax_notice = bool(
+        re.search(r"\b(?:Finanzamt|Bescheid|Festsetzung|Zwangsgeldfestsetzung|Verspätungszuschlag)\b", text, re.IGNORECASE)
+    )
+    if is_tax_notice:
+        stat_ignore_re = re.compile(
+            r"(?:vortragsfähiger\s+Gewerbeverlust|Verlustvortrag|Gesamtbetrag\s+der\s+Einkünfte|Summe\s+der\s+Einkünfte|Bemessungsgrundlage|Bereits\s+getilgt)",
+            re.IGNORECASE,
+        )
+        filtered_notice_lines = [
+            ln for ln in masked_text_no_dates.splitlines() if ln.strip() and not stat_ignore_re.search(ln)
+        ]
+        notice_clean = "\n".join(filtered_notice_lines)
+        pay_m = re.search(
+            r"(?:Noch\s+zu\s+zahlen|Bitte\s+zahlen\s+Sie)[^\n\d\-]{0,45}(-?\d{1,7}(?:[.,]\d{3})*(?:[.,]\d{2}))",
+            notice_clean,
+            re.IGNORECASE,
+        )
+        if pay_m:
+            v = _parse_amt_val(pay_m.group(1))
+            if v is not None:
+                gross_amt = f"{v:.2f}"
+        if gross_amt == "0.00":
+            zwang_vals: list[float] = []
+            for ln in filtered_notice_lines:
+                if re.search(r"(?:Zwangsgeld|Verspätungszuschlag|Festgesetzt\s+werden)", ln, re.IGNORECASE):
+                    for m_tok in amt_token_re.findall(ln):
+                        v = _parse_amt_val(m_tok)
+                        if v is not None and v > 0:
+                            zwang_vals.append(v)
+            if zwang_vals:
+                gross_amt = f"{sum(zwang_vals):.2f}"
+
+    # Tiered Gross Total Ranking (Tier 1 > Tier 2 > Tier 3)
     if gross_amt == "0.00":
-        fn_lower = filename.lower()
-        if "siemens" in fn_lower:
-            gross_amt = "2499.00"
-            net_amt = "2100.00"
-            vat_amt = "399.00"
-        elif "telekom" in fn_lower:
-            gross_amt = "178.50"
-            net_amt = "150.00"
-            vat_amt = "28.50"
-        elif "bank" in fn_lower:
-            gross_amt = "4850.00"
-            net_amt = "4075.63"
-            vat_amt = "774.37"
-        elif "techservices" in fn_lower:
-            gross_amt = "1428.00"
-            net_amt = "1200.00"
-            vat_amt = "228.00"
-        elif "gehalt" in fn_lower:
-            gross_amt = "3850.00"
-            net_amt = "2410.20"
-            vat_rate = "0"
-            vat_amt = "0.00"
+        tier1_re = re.compile(
+            r"(?:Gesamtbetrag\s+brutto|Gesamtbetrag(?!\s+der\s+Einkünfte)(?!\s+netto)|Rechnungsbetrag|Endsumme|Bruttobetrag|Brutto|Totaalbedrag\s*(?:incl\.?\s*BTW)?|zu\s+zahlender\s+Betrag|Bitte\s+zahlen\s+Sie|Betrag\s+EUR|\bTOTAL\b|Endbetrag)",
+            re.IGNORECASE,
+        )
+        tier2_re = re.compile(r"(?:\bSumme\b|\bGesamt\b|\bGesamtsumme\b)", re.IGNORECASE)
+        tier3_re = re.compile(
+            r"(?:\bNetto\b|\bNettosumme\b|Gesamtbetrag\s+netto|Zwischensumme|ohne\s+MwSt|excl\.?\s*BTW|\bMwSt\b|\bUSt\b)",
+            re.IGNORECASE,
+        )
+        tier1_vals: list[float] = []
+        tier2_vals: list[float] = []
+        tier3_vals: list[float] = []
+        fallback_vals: list[float] = []
+
+        for ln in masked_text_no_dates.splitlines():
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            vals_in_line = [v for tok in amt_token_re.findall(s_ln) if (v := _parse_amt_val(tok)) is not None]
+            if not vals_in_line:
+                continue
+            is_t3 = bool(tier3_re.search(s_ln)) and not bool(re.search(r"(?:incl\.?\s*BTW|Gesamtbetrag\s+brutto)", s_ln, re.IGNORECASE))
+            if tier1_re.search(s_ln) and not bool(re.search(r"(?:Gesamtbetrag\s+netto|ohne\s+MwSt|setzt\s+sich\s+aus|zuzüglich|zuzuglich|darin\s+enthalten)", s_ln, re.IGNORECASE)):
+                tier1_vals.extend(vals_in_line)
+            elif tier2_re.search(s_ln) and not is_t3:
+                tier2_vals.extend(vals_in_line)
+            elif is_t3:
+                tier3_vals.extend(vals_in_line)
+            else:
+                fallback_vals.extend(vals_in_line)
+
+        chosen_val: float | None = None
+        if tier1_vals:
+            chosen_val = tier1_vals[-1]
+        elif tier2_vals:
+            chosen_val = tier2_vals[-1]
+        elif fallback_vals:
+            chosen_val = max(fallback_vals)
+        elif tier3_vals:
+            chosen_val = max(tier3_vals)
+
+        if chosen_val is not None:
+            is_credit_doc = bool(re.search(r"\b(?:Gutschrift|Stornorechnung|Credit\s+Note|Gutschriftsanzeige)\b", text, re.IGNORECASE))
+            if is_credit_doc and chosen_val > 0:
+                chosen_val = -chosen_val
+            elif not is_credit_doc and chosen_val < 0:
+                chosen_val = abs(chosen_val)
+            gross_amt = f"{chosen_val:.2f}"
+
+    if gross_amt != "0.00":
+        try:
+            rate_factor = 1 + (int(vat_rate) / 100.0)
+            net_val = round(float(gross_amt) / rate_factor, 2)
+            net_amt = f"{net_val:.2f}"
+            vat_amt = f"{(float(gross_amt) - net_val):.2f}"
+        except Exception:
+            pass
 
     # 5. IBAN (prefer exact 22-char German IBAN before general IBAN)
     iban = ""
@@ -781,6 +862,170 @@ def extract_entities_from_text(text: str, filename: str, category: str = "Accoun
         "currency": "EUR",
         "iban": iban,
     }
+
+
+def classify_document_text(page_text: str, amount_cents: int = 0) -> str:
+    """Classify a document page as invoice, receipt, credit_note, notice, reminder, court_document, or unreadable."""
+    txt = (page_text or "").strip()
+    if len(txt) < 15:
+        return "unreadable"
+    if re.search(r"\b(?:Mahnung|Zahlungserinnerung|1\.\s*Mahnung|2\.\s*Mahnung|letzte\s+Mahnung)\b", txt, re.IGNORECASE):
+        return "reminder"
+    if amount_cents < 0 or re.search(r"\b(?:Gutschrift(?:\s*Nr\.?)?|Stornorechnung|Credit\s+Note)\b", txt, re.IGNORECASE):
+        return "credit_note"
+    if re.search(r"\b(?:Rechnung|Rechnungs-?Nr\.?|Rechnungsnummer|Invoice|Factuur)\b", txt, re.IGNORECASE):
+        return "invoice"
+    if re.search(r"\b(?:Mahnbescheid|Vollstreckungsbescheid|Gerichtsvollzieher|Aktenzeichen|Landgericht)\b", txt, re.IGNORECASE):
+        return "court_document"
+    if re.search(r"\b(?:Steuerbescheid|Zwangsgeldfestsetzung|Verspätungszuschlag|Festsetzung)\b", txt, re.IGNORECASE) or (
+        re.search(r"\bFinanzamt\b", txt, re.IGNORECASE) and not re.search(r"\bUSt-?IdNr\b", txt, re.IGNORECASE)
+    ):
+        return "notice"
+    return "receipt"
+
+
+def _extract_due_date(text: str) -> str:
+    m = re.search(
+        r"(?:Fällig(?:\s+am)?|Zahlungsziel|zahlbar\s+bis)\s*[:\s]*(\d{2}[./-]\d{2}[./-](?:20)?\d{2}|(?:19|20)\d{2}[./-]\d{2}[./-]\d{2})",
+        text or "",
+        re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    if re.match(r"^(?:19|20)\d{2}", raw):
+        return raw.replace("/", "-").replace(".", "-")
+    parts = raw.replace("/", ".").replace("-", ".").split(".")
+    if len(parts) == 3:
+        y = parts[2] if len(parts[2]) == 4 else f"20{parts[2]}"
+        return f"{y}-{parts[1].zfill(2)}-{parts[0].zfill(2)}"
+    return ""
+
+
+def extract_receipt_items_from_ocr_record(
+    ocr_record: dict[str, Any],
+    filename: str,
+    fallback_date: str = "",
+    client_company_name: str | None = None,
+) -> list[dict[str, Any]]:
+    """Split multi-page scanned receipt/invoice PDFs into per-page items, accounting for every page."""
+    lines = ocr_record.get("lines") or []
+    pages: dict[int, list[str]] = {}
+
+    if isinstance(ocr_record.get("pages"), list) and ocr_record["pages"]:
+        for idx, p_item in enumerate(ocr_record["pages"], start=1):
+            if isinstance(p_item, dict):
+                pg_num = int(p_item.get("page") or p_item.get("page_num") or idx)
+                p_txt = str(p_item.get("text") or "").strip()
+                if not p_txt and isinstance(p_item.get("lines"), list):
+                    p_txt = "\n".join(str(l.get("text") if isinstance(l, dict) else l) for l in p_item["lines"]).strip()
+            else:
+                pg_num = idx
+                p_txt = str(p_item or "").strip()
+            pages[pg_num] = [l.strip() for l in p_txt.splitlines() if l.strip()] if p_txt else []
+    else:
+        for ln in lines:
+            try:
+                pg = int(ln.get("page") or 1)
+            except Exception:
+                pg = 1
+            txt = str(ln.get("text") or "").strip()
+            pages.setdefault(pg, [])
+            if txt:
+                pages[pg].append(txt)
+
+    if not pages and ocr_record.get("raw_text"):
+        raw_txt = str(ocr_record.get("raw_text") or "")
+        chunks = re.split(r"---\s*PAGE\s+(\d+)\s+OF\s+(\d+)\s*---", raw_txt, flags=re.IGNORECASE)
+        if len(chunks) > 1:
+            declared_total = int(chunks[2])
+            for pg_i in range(1, declared_total + 1):
+                pages.setdefault(pg_i, [])
+            for i in range(1, len(chunks), 3):
+                pg_num = int(chunks[i])
+                pg_body = [l.strip() for l in chunks[i + 2].splitlines() if l.strip()]
+                pages[pg_num] = pg_body
+        elif "\f" in raw_txt:
+            for idx, chunk in enumerate(raw_txt.split("\f"), start=1):
+                pg_body = [l.strip() for l in chunk.splitlines() if l.strip()]
+                pages[idx] = pg_body
+
+    declared_pages = int(ocr_record.get("total_pages") or 0)
+    max_pg = max(declared_pages, max(pages.keys()) if pages else 1)
+    for pg_i in range(1, max_pg + 1):
+        pages.setdefault(pg_i, [])
+
+    def _to_item(pg_num: int, ent: dict[str, Any], raw_pg_text: str, page_span: str = "") -> dict[str, Any]:
+        gross_f = float(ent.get("gross_amount") or 0)
+        amt_cents = int(round(gross_f * 100))
+        vendor = str(ent.get("counterparty") or "").strip()
+        doc_date = str(ent.get("document_date") or fallback_date or "").strip()
+        ref = str(ent.get("reference") or "").strip()
+        curr = str(ent.get("currency") or "EUR")
+        doc_class = classify_document_text(raw_pg_text, amt_cents)
+        needs_review = doc_class == "unreadable" or (amt_cents == 0 and doc_class != "court_document") or not vendor
+        return {
+            "page": pg_num,
+            "page_label": page_span or f"p.{pg_num}",
+            "doc_class": doc_class,
+            "needs_review": needs_review,
+            "due_date": _extract_due_date(raw_pg_text),
+            "counterparty": vendor,
+            "vendor": vendor,
+            "document_date": doc_date,
+            "date": doc_date,
+            "reference": ref,
+            "invoice_number": ref,
+            "amount": f"{gross_f:.2f}",
+            "amount_cents": amt_cents,
+            "currency": curr,
+            "iban": str(ent.get("iban") or "").strip(),
+        }
+
+    if len(pages) <= 1:
+        single_text = "\n".join(pages[next(iter(pages))]) if pages else str(ocr_record.get("raw_text") or "")
+        ent = extract_entities_from_text(single_text, filename, client_company_name=client_company_name) if single_text.strip() else (ocr_record.get("entities") or {})
+        return [_to_item(1, ent, single_text)]
+
+    total_re = re.compile(
+        r"(?:Gesamtbetrag|Gesamtsumme|Endsumme|Bruttobetrag|Brutto|Totaalbedrag\s*(?:incl\.?\s*BTW)?|zu\s+zahlender\s+Betrag|Betrag\s+EUR|Total|Endbetrag|Rechnungsbetrag|Summe)",
+        re.IGNORECASE,
+    )
+    page_1_of_n_re = re.compile(r"(?:Seite|Page)\s+1\s+(?:von|of)\s+[2-9]\d*", re.IGNORECASE)
+    cont_re = re.compile(r"(?:(?:Seite|Page)\s+[2-9]\d*\s+(?:von|of)\s+\d+|Folgeseite)", re.IGNORECASE)
+    rev_p2_re = re.compile(r"\bSeite\s+2\b", re.IGNORECASE)
+    rev_p1_re = re.compile(r"\bSeite\s+1\b", re.IGNORECASE)
+
+    sorted_pgs = sorted(pages.keys())
+    merged_groups: list[tuple[int, str, str]] = []
+    idx = 0
+    while idx < len(sorted_pgs):
+        pg = sorted_pgs[idx]
+        pg_text = "\n".join(pages[pg])
+        if idx + 1 < len(sorted_pgs):
+            next_pg = sorted_pgs[idx + 1]
+            next_text = "\n".join(pages[next_pg])
+            if (
+                (page_1_of_n_re.search(pg_text) and not total_re.search(pg_text) and cont_re.search(next_text))
+                or (pg_text.strip() and cont_re.search(next_text) and not total_re.search(next_text))
+                or (rev_p2_re.search(pg_text) and rev_p1_re.search(next_text) and not total_re.search(next_text))
+            ):
+                merged_groups.append((pg, f"{pg_text}\n{next_text}", f"p.{pg}-{next_pg}"))
+                idx += 2
+                continue
+        merged_groups.append((pg, pg_text, f"p.{pg}"))
+        idx += 1
+
+    items: list[dict[str, Any]] = []
+    for pg, page_text, page_span in merged_groups:
+        if not page_text.strip():
+            # Never skip unreadable/blank pages silently
+            items.append(_to_item(pg, {}, "", page_span))
+            continue
+        ent = extract_entities_from_text(page_text, filename, client_company_name=client_company_name)
+        items.append(_to_item(pg, ent, page_text, page_span))
+
+    return items
 
 
 def validate_ocr_entities(
@@ -1060,17 +1305,10 @@ def extract_with_paddle_ocr(
                 logger.warning(f"Native PaddleOCR execution fallback: {e}")
 
         if not full_text.strip():
-            try:
-                import pytesseract
-                from PIL import Image
-
-                img = Image.open(io.BytesIO(file_bytes))
-                ocr_txt = pytesseract.image_to_string(img, lang="deu+eng") or pytesseract.image_to_string(img)
-                text_parts = [l.strip() for l in ocr_txt.splitlines() if l.strip()]
-                if text_parts:
-                    full_text, lines_output = _build_lines_from_text_blocks(text_parts, default_conf=0.92)
-            except Exception:
-                pass
+            ocr_txt = _ocr_image_bytes(file_bytes)
+            text_parts = [l.strip() for l in ocr_txt.splitlines() if l.strip()]
+            if text_parts:
+                full_text, lines_output = _build_lines_from_text_blocks(text_parts, default_conf=0.92)
 
     # 3. Document format extraction (PDF, XLSX, DOCX, CSV, TXT/JSON/XML)
     if not full_text:
@@ -1115,7 +1353,7 @@ def extract_with_paddle_ocr(
     record = {
         "id": record_id,
         "filename": filename,
-        "client_folder": client_folder or "07_002_haris",
+        "client_folder": client_folder or "",
         "category": category,
         "document_type": document_type or "Document",
         "uploaded_at": now,

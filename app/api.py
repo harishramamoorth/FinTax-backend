@@ -206,6 +206,9 @@ def upload_file(
     month: int | None = Form(None, ge=1, le=12, description="Defaults to current month"),
     uploaded_by: str | None = Form(None, description="Optional, for your own tracking"),
     document_type: str | None = Form(None, description="Specific type of document (e.g. ID card / Passport, Payslips)"),
+    account_id: str | None = Form(None),
+    expected_iban: str | None = Form(None),
+    document_group: str | None = Form(None),
     current_client: ClientAccount | None = Depends(get_current_client),
     db: Session = Depends(get_db),
 ):
@@ -257,10 +260,67 @@ def upload_file(
         .first()
     )
     if existing_dup is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Duplicate file blocked: '{filename}' has already been uploaded.",
+        from app.models import ClientAreaRecord, MoneyStatement
+        has_active_stmt = (
+            db.query(MoneyStatement)
+            .filter(MoneyStatement.client_id == client_folder, MoneyStatement.filename == filename)
+            .first()
+            is not None
         )
+        has_active_rec = any(
+            r.record_type != "action_request"
+            and r.status != "deleted"
+            and str((r.data or {}).get("file_name") or "").strip().lower() == filename.lower()
+            for r in db.query(ClientAreaRecord)
+            .filter(ClientAreaRecord.client_folder == client_folder, ClientAreaRecord.area == "fibu")
+            .all()
+        )
+        if has_active_stmt or has_active_rec:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Duplicate file blocked: '{filename}' has already been uploaded.",
+            )
+        existing_dup.is_deleted = True
+        db.flush()
+
+    # Fast IBAN pre-check for bank statements BEFORE uploading to Drive/DB
+    if expected_iban and (
+        (document_group or "").strip().lower() == "bank_statement"
+        or "statement" in (document_type or "").lower()
+    ):
+        try:
+            from app.services.money_tracking_service import extract_iban_from_text, extract_statement_metadata, looks_like_bank_statement, normalize_iban
+            norm_exp = normalize_iban(expected_iban)
+            p1_text = ""
+            if filename.lower().endswith(".pdf") and b"%%EOF" in file_bytes[-4096:]:
+                import pypdf
+                reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+                if reader.pages:
+                    p1_text = (reader.pages[0].extract_text() or "").strip()
+            elif filename.lower().endswith((".csv", ".txt", ".xml", ".sta", ".mt940")):
+                p1_text = file_bytes[:16384].decode("utf-8", errors="ignore")
+            if norm_exp and p1_text and looks_like_bank_statement(p1_text, filename, document_group=document_group or ""):
+                hdr_lines = "\n".join(p1_text.splitlines()[:35])
+                det_iban = normalize_iban(extract_iban_from_text(hdr_lines))
+                if det_iban and det_iban != norm_exp:
+                    meta_p1 = extract_statement_metadata(p1_text)
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "status": "iban_mismatch",
+                            "expected_iban": norm_exp,
+                            "detected_iban": det_iban,
+                            "detected_bank_name": meta_p1.get("bank_name") or "",
+                            "message": (
+                                f"This bank statement belongs to IBAN {det_iban}, "
+                                f"which does not belong to the selected account ({norm_exp})."
+                            ),
+                        },
+                    )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
 
     file_uuid = uuid.uuid4()
     try:
@@ -320,162 +380,184 @@ def upload_file(
     from app.ws_events import publish_event
     publish_event("files_updated", client_folder=client_folder, extra={"action": "upload"})
 
-    # 3. PaddleOCR automatic extraction & persistent recording
-    ocr_record = None
-    try:
-        from app.services.paddle_ocr_service import extract_with_paddle_ocr
+    def _run_post_upload_pipeline() -> None:
+        import sys
+        from app.database import SessionLocal
 
-        ocr_record = extract_with_paddle_ocr(
-            file_bytes=file_bytes,
-            filename=filename,
-            client_folder=client_folder,
-            category=category.value,
-            document_type=document_type,
-            enforce_field_warnings=False,
-            override_warning=warning,
-        )
-    except Exception as ocr_err:
-        logger.warning("PaddleOCR auto-extraction warning for %s: %s", filename, ocr_err)
-
-    if ocr_record and category.value == "Accounting" and not is_csv and month:
-        from app.services.accounting.cloud_ai_engine import run_cloud_ai_accounting_pipeline
-        from app.services.accounting.pipeline import ingest_ocr_record
-
+        main_mod = sys.modules.get("main")
+        fastapi_app = getattr(main_mod, "app", None)
+        override_db = fastapi_app.dependency_overrides.get(get_db) if fastapi_app else None
+        bg_gen = override_db() if override_db else None
+        bg_db = next(bg_gen) if bg_gen else SessionLocal()
         try:
-            ocr_record_for_db = dict(ocr_record)
-            pages_payload: list[dict[str, Any]] = []
-            if filename.lower().endswith(".pdf") and b"%%EOF" in file_bytes[-4096:]:
+            bg_row = bg_db.get(DriveFile, file_uuid)
+            if not bg_row or bg_row.is_deleted:
+                return
+            bg_client = None
+            if current_client:
+                bg_client = bg_db.get(ClientAccount, current_client.id)
+
+            ocr_record = None
+            local_warning = warning
+            try:
+                from app.services.paddle_ocr_service import extract_with_paddle_ocr
+
+                ocr_record = extract_with_paddle_ocr(
+                    file_bytes=file_bytes,
+                    filename=filename,
+                    client_folder=client_folder,
+                    category=category.value,
+                    document_type=document_type,
+                    enforce_field_warnings=False,
+                    override_warning=local_warning,
+                )
+            except Exception as ocr_err:
+                logger.warning("PaddleOCR auto-extraction warning for %s: %s", filename, ocr_err)
+
+            if ocr_record and category.value == "Accounting" and not is_csv and month:
+                from app.services.accounting.cloud_ai_engine import run_cloud_ai_accounting_pipeline
+                from app.services.accounting.pipeline import ingest_ocr_record
+
                 try:
-                    import pypdf
-                    from app.services.paddle_ocr_service import _extract_page_text_layout
+                    ocr_record_for_db = dict(ocr_record)
+                    pages_payload: list[dict[str, Any]] = []
+                    if filename.lower().endswith(".pdf") and b"%%EOF" in file_bytes[-4096:]:
+                        try:
+                            import pypdf
+                            from app.services.paddle_ocr_service import _extract_page_text_layout
 
-                    reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-                    for page_num, pdf_page in enumerate(reader.pages, start=1):
-                        txt = _extract_page_text_layout(pdf_page).strip()
-                        if txt:
-                            pages_payload.append({"page": page_num, "text": txt})
-                except Exception:
-                    pages_payload = []
-            if not pages_payload and isinstance(ocr_record.get("lines"), list):
-                lines_by_page: dict[int, list[str]] = {}
-                for line_item in ocr_record["lines"]:
-                    if isinstance(line_item, dict) and str(line_item.get("text") or "").strip():
-                        p_no = int(line_item.get("page") or 1)
-                        lines_by_page.setdefault(p_no, []).append(str(line_item["text"]).strip())
-                for p_no in sorted(lines_by_page):
-                    pages_payload.append({"page": p_no, "text": "\n".join(lines_by_page[p_no])})
-            if pages_payload:
-                ocr_record_for_db["pages"] = pages_payload
-                ocr_record_for_db["raw_text"] = "\n\n".join(
-                    f"--- PAGE {p['page']} ---\n{p['text']}" for p in pages_payload
-                )
+                            reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+                            for page_num, pdf_page in enumerate(reader.pages, start=1):
+                                txt = _extract_page_text_layout(pdf_page).strip()
+                                if txt:
+                                    pages_payload.append({"page": page_num, "text": txt})
+                        except Exception:
+                            pages_payload = []
+                    if not pages_payload and isinstance(ocr_record.get("lines"), list):
+                        lines_by_page: dict[int, list[str]] = {}
+                        for line_item in ocr_record["lines"]:
+                            if isinstance(line_item, dict) and str(line_item.get("text") or "").strip():
+                                p_no = int(line_item.get("page") or 1)
+                                lines_by_page.setdefault(p_no, []).append(str(line_item["text"]).strip())
+                        for p_no in sorted(lines_by_page):
+                            pages_payload.append({"page": p_no, "text": "\n".join(lines_by_page[p_no])})
+                    if pages_payload:
+                        ocr_record_for_db["pages"] = pages_payload
+                        ocr_record_for_db["raw_text"] = "\n\n".join(
+                            f"--- PAGE {p['page']} ---\n{p['text']}" for p in pages_payload
+                        )
 
-            # Post-OCR check: only flag warning / Re-upload when OCR confirms the file is unreadable,
-            # clearly the wrong category, or missing mandatory details needed to build a CSV.
-            raw_ocr_text = str(ocr_record_for_db.get("raw_text") or "").strip()
-            lower_ocr = raw_ocr_text.lower()
-            has_amount = bool(re.search(r"\d+[.,]\d{2}", raw_ocr_text))
-            has_date = bool(re.search(r"\b\d{2}\.\d{2}\.\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", raw_ocr_text))
-            strong_formation = any(
-                kw in lower_ocr for kw in ("reisepass", "personalausweis", "gewerbeanmeldung", "handelsregisterauszug", "gesellschaftsvertrag")
-            )
-            strong_payroll = any(
-                kw in lower_ocr for kw in ("entgeltabrechnung", "lohnabrechnung", "gehaltsabrechnung", "brutto-entgelt", "netto-auszahlung")
-            )
-            if len(raw_ocr_text) < 20:
-                warning = (
-                    "Please re-upload: Missing required field(s): Readable text, Transaction dates, Amounts. "
-                    "OCR could not read any text from this file to generate a CSV."
-                )
-            elif strong_formation and not has_amount:
-                warning = (
-                    "Please re-upload: Wrong category — OCR detected a Formation/ID document "
-                    "(Missing required field(s): Accounting transactions, Amounts, Dates). "
-                    "Please upload an Accounting document or move this file to Formation."
-                )
-            elif strong_payroll and not ("kontoauszug" in lower_ocr or "iban" in lower_ocr):
-                warning = (
-                    "Please re-upload: Wrong category — OCR detected a Payroll payslip "
-                    "(Missing required field(s): Accounting invoice/statement details). "
-                    "Please upload this file to Payroll instead."
-                )
-            elif not has_amount or not has_date:
-                missing_parts = []
-                if not has_amount:
-                    missing_parts.append("Amounts (Net/Gross)")
-                if not has_date:
-                    missing_parts.append("Document/Transaction Date")
-                warning = (
-                    f"Please re-upload: Missing required field(s): {', '.join(missing_parts)}. "
-                    "Cannot generate DATEV CSV without these details. Please upload a complete, clear document."
-                )
-
-            if warning:
-                row.warning = warning
-
-            document = ingest_ocr_record(db, row, ocr_record_for_db, current_client)
-            has_ai_key = bool(settings.anthropic_api_key and settings.anthropic_api_key.get_secret_value().strip())
-            if not warning:
-                if has_ai_key:
-                    document.status = "unprocessed"
-                    document.error_message = None
-                else:
-                    document.status = "needs_review"
-                    document.error_message = (
-                        "Cloud AI (ANTHROPIC_API_KEY) is required to process accounting documents and generate CSVs."
+                    raw_ocr_text = str(ocr_record_for_db.get("raw_text") or "").strip()
+                    lower_ocr = raw_ocr_text.lower()
+                    has_amount = bool(re.search(r"\d+[.,]\d{2}", raw_ocr_text))
+                    has_date = bool(re.search(r"\b\d{2}\.\d{2}\.\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b", raw_ocr_text))
+                    strong_formation = any(
+                        kw in lower_ocr for kw in ("reisepass", "personalausweis", "gewerbeanmeldung", "handelsregisterauszug", "gesellschaftsvertrag")
                     )
-            db.commit()
-            if (document_type or "").lower() not in ("bank statements", "cash statement"):
-                try:
-                    from app.models import MoneyDocument
-                    from app.services.money_tracking_service import run_reconciliation_checks, to_cents
+                    strong_payroll = any(
+                        kw in lower_ocr for kw in ("entgeltabrechnung", "lohnabrechnung", "gehaltsabrechnung", "brutto-entgelt", "netto-auszahlung")
+                    )
+                    if len(raw_ocr_text) < 20:
+                        local_warning = (
+                            "Please re-upload: Missing required field(s): Readable text, Transaction dates, Amounts. "
+                            "OCR could not read any text from this file to generate a CSV."
+                        )
+                    elif strong_formation and not has_amount:
+                        local_warning = (
+                            "Please re-upload: Wrong category — OCR detected a Formation/ID document "
+                            "(Missing required field(s): Accounting transactions, Amounts, Dates). "
+                            "Please upload an Accounting document or move this file to Formation."
+                        )
+                    elif strong_payroll and not ("kontoauszug" in lower_ocr or "iban" in lower_ocr):
+                        local_warning = (
+                            "Please re-upload: Wrong category — OCR detected a Payroll payslip "
+                            "(Missing required field(s): Accounting invoice/statement details). "
+                            "Please upload this file to Payroll instead."
+                        )
+                    elif not has_amount or not has_date:
+                        missing_parts = []
+                        if not has_amount:
+                            missing_parts.append("Amounts (Net/Gross)")
+                        if not has_date:
+                            missing_parts.append("Document/Transaction Date")
+                        local_warning = (
+                            f"Please re-upload: Missing required field(s): {', '.join(missing_parts)}. "
+                            "Cannot generate DATEV CSV without these details. Please upload a complete, clear document."
+                        )
 
-                    ent = ocr_record.get("entities") or {}
-                    gross_cents = abs(to_cents(ent.get("gross_amount") or "0"))
-                    if gross_cents > 0:
+                    if local_warning:
+                        bg_row.warning = local_warning
+
+                    document = ingest_ocr_record(bg_db, bg_row, ocr_record_for_db, bg_client)
+                    has_ai_key = bool(settings.anthropic_api_key and settings.anthropic_api_key.get_secret_value().strip())
+                    if not local_warning:
+                        if has_ai_key:
+                            document.status = "unprocessed"
+                            document.error_message = None
+                        else:
+                            document.status = "needs_review"
+                            document.error_message = (
+                                "Cloud AI (ANTHROPIC_API_KEY) is required to process accounting documents and generate CSVs."
+                            )
+                    bg_db.commit()
+                    try:
+                        from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
+
                         period_month = f"{year}-{int(month):02d}"
-                        db.add(MoneyDocument(
+                        ingest_res = ingest_bookkeeping_upload_to_money_tracking(
+                            bg_db,
                             client_id=client_folder,
-                            drive_file_id=file_uuid,
+                            file_bytes=file_bytes,
                             filename=filename,
-                            document_type=document_type or "Receipt",
-                            vendor=str(ent.get("counterparty") or "")[:190],
-                            date=str(ent.get("document_date") or f"{period_month}-01")[:20],
-                            amount_cents=gross_cents,
-                            currency=str(ent.get("currency") or "AED")[:8],
+                            ocr_record=ocr_record,
+                            document_type=document_type or "",
                             month=period_month,
                             file_url=f"/api/files/{file_uuid}/content",
-                        ))
-                        db.commit()
-                        run_reconciliation_checks(db, client_folder, month=period_month)
-                except Exception as money_err:
-                    logger.warning("MoneyDocument registration notice: %s", money_err)
-            if not warning and background_tasks and has_ai_key:
-                background_tasks.add_task(
-                    run_cloud_ai_accounting_pipeline,
-                    str(document.id),
-                )
-        except Exception as pipeline_error:
-            db.rollback()
-            failed_row = db.get(DriveFile, file_uuid)
-            if failed_row:
-                failed_row.warning = "OCR completed, but accounting pipeline registration failed."
-                try:
-                    db.commit()
-                    row = failed_row
+                            drive_file_id=str(file_uuid),
+                            uploaded_by=uploaded_by or "",
+                            expected_iban=expected_iban or "",
+                            expected_account_id=account_id or "",
+                            document_group=document_group or "",
+                        )
+                        if isinstance(ingest_res, dict) and ingest_res.get("status") == "iban_mismatch":
+                            bg_row.is_deleted = True
+                            bg_row.warning = str(ingest_res.get("message") or "Statement IBAN mismatch.")[:500]
+                            bg_db.commit()
+                        publish_event("money_tracking_updated", client_folder=client_folder)
+                        publish_event("client_area_updated", client_folder=client_folder)
+                        publish_event("files_updated", client_folder=client_folder)
+                    except Exception as money_err:
+                        logger.warning("Money Tracking auto-ingestion skipped: %s", money_err)
+                    if not local_warning and has_ai_key:
+                        run_cloud_ai_accounting_pipeline(str(document.id))
                 except Exception:
-                    db.rollback()
+                    bg_db.rollback()
+                    failed_row = bg_db.get(DriveFile, file_uuid)
+                    if failed_row:
+                        failed_row.warning = "OCR completed, but accounting pipeline registration failed."
+                        try:
+                            bg_db.commit()
+                        except Exception:
+                            bg_db.rollback()
                     logger.exception(
-                        "Could not save processing warning for uploaded file (file_id=%s)",
+                        "File was saved to Drive and the database, but its accounting pipeline failed (file_id=%s)",
                         file_uuid,
                     )
-            logger.exception(
-                "File was saved to Drive and the database, but its accounting pipeline failed (file_id=%s)",
-                file_uuid,
-            )
+            if category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not local_warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
+                auto_process_single_csv_document(client_folder, category.value, year, month, file_bytes, filename, document_type)
+        finally:
+            if bg_gen:
+                try:
+                    next(bg_gen)
+                except StopIteration:
+                    pass
+            else:
+                bg_db.close()
 
-    if background_tasks and category.value in {"Formation", "Payroll", "Correspondence"} and not is_csv and not warning and filename.lower().endswith((".pdf", ".png", ".jpg", ".jpeg", ".webp", ".docx")):
-        background_tasks.add_task(auto_process_single_csv_document, client_folder, category.value, year, month, file_bytes, filename, document_type)
+    if background_tasks:
+        background_tasks.add_task(_run_post_upload_pipeline)
+    else:
+        _run_post_upload_pipeline()
 
     return row
 
@@ -485,86 +567,8 @@ _DEFAULT_FILES_SEEDED = False
 
 def seed_default_files(db: Session):
     global _DEFAULT_FILES_SEEDED
-    if _DEFAULT_FILES_SEEDED:
-        return
-    try:
-        now = datetime.now(ZoneInfo(settings.timezone))
-        # Note: Do not auto-seed fake mock files into active client folders like 07_002_haris.
-        # Authenticated clients must strictly view their own uploaded records.
-
-        # Seed initial sample files for demo Fintax client folders only if completely empty
-        for fin_folder in ["07_005_fintax", "05_004_fin"]:
-            fin_count = db.query(DriveFile).filter(
-                DriveFile.client_folder == fin_folder,
-                DriveFile.is_deleted == False
-            ).count()
-            if fin_count == 0:
-                fin_defaults = [
-                    {
-                        "filename": "202602_Ausgangsrechnungen.pdf",
-                        "category": "Accounting",
-                        "document_type": "Sales Invoices",
-                        "year": 2026,
-                        "month": 2,
-                        "size_bytes": 2840000,
-                        "mime_type": "application/pdf",
-                        "drive_file_id": f"seed_sales_{fin_folder}",
-                        "drive_folder_id": f"clientauth_{fin_folder}_2026_Accounting",
-                    },
-                    {
-                        "filename": "202602_Bankkontoauszug.pdf",
-                        "category": "Accounting",
-                        "document_type": "Bank statements",
-                        "year": 2026,
-                        "month": 2,
-                        "size_bytes": 1450000,
-                        "mime_type": "application/pdf",
-                        "drive_file_id": f"seed_bank_{fin_folder}",
-                        "drive_folder_id": f"clientauth_{fin_folder}_2026_Accounting",
-                    },
-                    {
-                        "filename": "Gewerbeanmeldung.pdf",
-                        "category": "Formation",
-                        "document_type": "Business Registration",
-                        "year": 2026,
-                        "month": 1,
-                        "size_bytes": 980000,
-                        "mime_type": "application/pdf",
-                        "drive_file_id": f"seed_gewerbe_{fin_folder}",
-                        "drive_folder_id": f"clientauth_{fin_folder}_2026_Formation",
-                    },
-                ]
-                for d in fin_defaults:
-                    # Guard against race conditions / server restarts hitting the unique key
-                    already = db.query(DriveFile).filter(
-                        DriveFile.drive_file_id == d["drive_file_id"]
-                    ).first()
-                    if already:
-                        continue
-                    db.add(DriveFile(
-                        id=uuid.uuid4(),
-                        client_folder=fin_folder,
-                        category=d["category"],
-                        year=d["year"],
-                        month=d["month"],
-                        is_csv=False,
-                        filename=d["filename"],
-                        mime_type=d["mime_type"],
-                        size_bytes=d["size_bytes"],
-                        drive_file_id=d["drive_file_id"],
-                        drive_folder_id=d["drive_folder_id"],
-                        uploaded_by="FinTax Seed",
-                        uploaded_at=now,
-                        document_type=d["document_type"],
-                        warning=None,
-                        is_deleted=False,
-                    ))
-                db.commit()
-                logger.info("Default client files seeded in database for folder %s.", fin_folder)
-        _DEFAULT_FILES_SEEDED = True
-    except Exception as e:
-        db.rollback()
-        logger.warning("Default file seeding skipped: %s", e)
+    _DEFAULT_FILES_SEEDED = True
+    return
 
 
 _DRIVE_SYNC_LAST_RUN: dict[str, float] = {}
@@ -634,6 +638,49 @@ def _purge_drive_file_artifacts(
             delete_matching_ocr_records(record_id=ocr_id)
         if other_same_name is None:
             delete_matching_ocr_records(client_folder=row.client_folder, filename=row.filename)
+
+    # Cascade cleanup to Money Tracking & ClientAreaRecord (fibu)
+    try:
+        from app.models import ClientAreaRecord, MoneyAlert, MoneyDocument, MoneyMatch, MoneyStatement, MoneyTransaction
+        from app.services.money_tracking_service import run_reconciliation_checks
+
+        fid_str = str(row.id)
+        stmts = [
+            s for s in db.query(MoneyStatement).filter(MoneyStatement.client_id == row.client_folder).all()
+            if s.drive_file_id == fid_str or (other_same_name is None and s.filename == row.filename)
+        ]
+        for s in stmts:
+            tx_ids = [t.id for t in db.query(MoneyTransaction.id).filter(MoneyTransaction.statement_id == s.id).all()]
+            if tx_ids:
+                db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyAlert).filter(MoneyAlert.statement_id == s.id).delete(synchronize_session=False)
+            db.delete(s)
+
+        docs = [
+            d for d in db.query(MoneyDocument).filter(MoneyDocument.client_id == row.client_folder).all()
+            if d.drive_file_id == fid_str
+            or (other_same_name is None and (d.filename == row.filename or d.filename.startswith(f"{row.filename} (p.")))
+        ]
+        for d in docs:
+            db.query(MoneyMatch).filter(MoneyMatch.document_id == d.id).delete(synchronize_session=False)
+            db.delete(d)
+
+        for rec in (
+            db.query(ClientAreaRecord)
+            .filter(ClientAreaRecord.client_folder == row.client_folder, ClientAreaRecord.area == "fibu")
+            .all()
+        ):
+            rdata = rec.data if isinstance(rec.data, dict) else {}
+            if str(rdata.get("file_id") or "") == fid_str or (other_same_name is None and str(rdata.get("file_name") or "") == row.filename):
+                db.delete(rec)
+
+        db.flush()
+        if stmts or docs:
+            run_reconciliation_checks(db, row.client_folder)
+    except Exception:
+        logger.warning("Money Tracking cascade cleanup skipped for DriveFile %s", row.id)
 
 
 def _sync_deleted_from_drive(db: Session, client_folder: str | None = None, *, force: bool = False) -> int:

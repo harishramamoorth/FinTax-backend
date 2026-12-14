@@ -382,6 +382,8 @@ def create_client_area_record(
         record_data["money_account_id"] = cash_account.id
 
     if area == "fibu" and record_type == "bookkeeping_submission" and document_group in {
+        "bank_statement",
+        "cash_statement",
         "receipt",
         "cash_receipt",
         "z_report",
@@ -391,32 +393,59 @@ def create_client_area_record(
         if file_id:
             drive_file = _get_owned_file(db, client, file_id)
             drive_file_id = str(drive_file.id)
-            money_document = (
-                db.query(MoneyDocument)
-                .filter(
-                    MoneyDocument.client_id == client.client_folder,
-                    MoneyDocument.drive_file_id == drive_file_id,
-                )
-                .first()
+            from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
+            from app.services.paddle_ocr_service import get_all_ocr_records
+
+            expected_iban = normalize_iban(str(record_data.get("account_iban") or record_data.get("expected_iban") or ""))
+            expected_acc_id = str(record_data.get("money_account_id") or record_data.get("account_id") or "")
+            if not expected_iban and expected_acc_id:
+                acc_obj = db.get(MoneyAccount, expected_acc_id)
+                if acc_obj and acc_obj.client_id == client.client_folder:
+                    expected_iban = normalize_iban(acc_obj.iban or "")
+
+            ocr_recs = get_all_ocr_records(client_folder=client.client_folder)
+            matched_ocr = next(
+                (r for r in ocr_recs if r.get("filename") == drive_file.filename),
+                None,
             )
-            if money_document is None:
-                period = str(record_data.get("period") or "")
-                doc_type_map = {
-                    "cash_receipt": "Cash receipt",
-                    "z_report": "Z-Report",
-                    "cash_book_page": "Paper cash book",
-                    "receipt": "Receipt",
-                }
-                money_document = MoneyDocument(
+            doc_type_map = {
+                "bank_statement": "Bank statement",
+                "cash_statement": "Cash statement",
+                "cash_receipt": "Cash receipt",
+                "z_report": "Z-Report",
+                "cash_book_page": "Paper cash book",
+                "receipt": "Receipt",
+            }
+            already_ingested = (
+                db.query(MoneyDocument)
+                .filter(MoneyDocument.client_id == client.client_folder, MoneyDocument.drive_file_id == drive_file_id)
+                .first()
+                is not None
+                or db.query(MoneyStatement)
+                .filter(MoneyStatement.client_id == client.client_folder, MoneyStatement.drive_file_id == drive_file_id)
+                .first()
+                is not None
+            )
+            if matched_ocr is not None or (not already_ingested and document_group not in {"bank_statement", "cash_statement"}):
+                ingest_res = ingest_bookkeeping_upload_to_money_tracking(
+                    db,
                     client_id=client.client_folder,
-                    drive_file_id=drive_file_id,
+                    file_bytes=b"",
                     filename=drive_file.filename,
+                    ocr_record=matched_ocr,
                     document_type=doc_type_map.get(document_group, "Receipt"),
-                    month=period,
-                    currency=(client.currency or "EUR").upper(),
+                    month=str(record_data.get("period") or ""),
                     file_url=f"/api/files/{drive_file_id}/content",
+                    drive_file_id=drive_file_id,
+                    uploaded_by=client.username,
+                    expected_iban=expected_iban,
+                    expected_account_id=expected_acc_id,
+                    document_group=document_group,
                 )
-                db.add(money_document)
+                if isinstance(ingest_res, dict) and ingest_res.get("status") == "iban_mismatch":
+                    drive_file.is_deleted = True
+                    db.commit()
+                    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ingest_res)
 
     record = ClientAreaRecord(
         client_folder=client.client_folder,
@@ -530,8 +559,53 @@ def delete_client_area_draft(
         raise HTTPException(status.HTTP_409_CONFLICT, "Only draft records can be deleted.")
     client_folder = record.client_folder
     record_type = record.record_type
+
+    if record_type == "bookkeeping_submission":
+        from app.models import DriveFile, MoneyDocument, MoneyMatch, MoneyStatement, MoneyTransaction
+        from app.services.money_tracking_service import run_reconciliation_checks
+
+        file_id = str(record_data.get("file_id") or "").strip()
+        file_name = str(record_data.get("file_name") or "").strip()
+
+        stmt_q = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_folder)
+        stmts = [
+            s for s in stmt_q.all()
+            if (file_id and (s.drive_file_id == file_id or s.id == file_id))
+            or (file_name and s.filename == file_name)
+        ]
+        for s in stmts:
+            tx_ids = [t.id for t in db.query(MoneyTransaction.id).filter(MoneyTransaction.statement_id == s.id).all()]
+            if tx_ids:
+                db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(tx_ids)).delete(synchronize_session=False)
+            db.delete(s)
+
+        doc_q = db.query(MoneyDocument).filter(MoneyDocument.client_id == client_folder)
+        docs_to_del = [
+            d for d in doc_q.all()
+            if (file_id and (d.drive_file_id == file_id or d.id == file_id))
+            or (file_name and (d.filename == file_name or d.filename.startswith(f"{file_name} (p.")))
+        ]
+        for d in docs_to_del:
+            db.query(MoneyMatch).filter(MoneyMatch.document_id == d.id).delete(synchronize_session=False)
+            db.delete(d)
+
     db.delete(record)
     db.commit()
+    if record_type == "bookkeeping_submission":
+        try:
+            from app.services.money_tracking_service import run_reconciliation_checks
+            run_reconciliation_checks(db, client_folder)
+        except Exception:
+            pass
+        try:
+            from app.services.paddle_ocr_service import delete_ocr_records
+            fn = str(record_data.get("file_name") or "").strip()
+            if fn:
+                delete_ocr_records(client_folder=client_folder, filename=fn)
+        except Exception:
+            pass
+        publish_event("money_tracking_updated", client_folder=client_folder)
     publish_event(
         "client_area_updated",
         client_folder=client_folder,
@@ -676,8 +750,53 @@ def delete_client_area_record_by_staff(
 
     client_folder = record.client_folder
     record_type = record.record_type
+
+    if record_type == "bookkeeping_submission":
+        from app.models import DriveFile, MoneyDocument, MoneyMatch, MoneyStatement, MoneyTransaction
+        from app.services.money_tracking_service import run_reconciliation_checks
+
+        file_id = str(record_data.get("file_id") or "").strip()
+        file_name = str(record_data.get("file_name") or "").strip()
+
+        stmt_q = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_folder)
+        stmts = [
+            s for s in stmt_q.all()
+            if (file_id and (s.drive_file_id == file_id or s.id == file_id))
+            or (file_name and s.filename == file_name)
+        ]
+        for s in stmts:
+            tx_ids = [t.id for t in db.query(MoneyTransaction.id).filter(MoneyTransaction.statement_id == s.id).all()]
+            if tx_ids:
+                db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(tx_ids)).delete(synchronize_session=False)
+            db.delete(s)
+
+        doc_q = db.query(MoneyDocument).filter(MoneyDocument.client_id == client_folder)
+        docs_to_del = [
+            d for d in doc_q.all()
+            if (file_id and (d.drive_file_id == file_id or d.id == file_id))
+            or (file_name and (d.filename == file_name or d.filename.startswith(f"{file_name} (p.")))
+        ]
+        for d in docs_to_del:
+            db.query(MoneyMatch).filter(MoneyMatch.document_id == d.id).delete(synchronize_session=False)
+            db.delete(d)
+
     db.delete(record)
     db.commit()
+    if record_type == "bookkeeping_submission":
+        try:
+            from app.services.money_tracking_service import run_reconciliation_checks
+            run_reconciliation_checks(db, client_folder)
+        except Exception:
+            pass
+        try:
+            from app.services.paddle_ocr_service import delete_ocr_records
+            fn = str(record_data.get("file_name") or "").strip()
+            if fn:
+                delete_ocr_records(client_folder=client_folder, filename=fn)
+        except Exception:
+            pass
+        publish_event("money_tracking_updated", client_folder=client_folder)
     publish_event(
         "client_area_updated",
         client_folder=client_folder,

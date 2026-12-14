@@ -54,13 +54,14 @@ app.add_middleware(
 
 # Quick start only - use Alembic migrations for real environments
 try:
-    from sqlalchemy import text
-    Base.metadata.create_all(bind=engine)
-    if "postgresql" in str(engine.url):
-        with engine.connect() as conn:
-            conn.execute(text("ALTER TABLE drive_files ADD COLUMN IF NOT EXISTS warning VARCHAR(500);"))
-            conn.execute(text("ALTER TABLE drive_files ADD COLUMN IF NOT EXISTS document_type VARCHAR(100);"))
-            conn.commit()
+    if engine is not None:
+        from sqlalchemy import text
+        Base.metadata.create_all(bind=engine)
+        if "postgresql" in str(engine.url):
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE drive_files ADD COLUMN IF NOT EXISTS warning VARCHAR(500);"))
+                conn.execute(text("ALTER TABLE drive_files ADD COLUMN IF NOT EXISTS document_type VARCHAR(100);"))
+                conn.commit()
     with SessionLocal() as seed_db:
         seed_default_staff(seed_db)
 except Exception as e:
@@ -105,6 +106,44 @@ def _check_cloud_ai_on_startup():
             print(f"[Cloud AI] Cloud AI NOT reachable - CSV creation: LATER ({msg[:120]})", flush=True)
 
 threading.Thread(target=_check_cloud_ai_on_startup, daemon=True, name="cloud-ai-health-check").start()
+
+
+def _check_mongo_on_startup():
+    try:
+        from app.config import settings
+        from app.mongo_session import check_mongo_connection
+
+        ok, err = check_mongo_connection()
+        if ok:
+            print(f"[MONGO] MongoDB connected OK (db={settings.mongodb_db_name})", flush=True)
+        else:
+            print(f"[MONGO] MongoDB NOT connected: {err}", flush=True)
+    except Exception as exc:
+        print(f"[MONGO] MongoDB startup check failed: {exc}", flush=True)
+
+
+threading.Thread(target=_check_mongo_on_startup, daemon=True, name="mongo-health-check").start()
+
+
+@app.get("/api/health/mongo")
+def mongo_health():
+    from app.config import settings
+    from app.mongo_session import check_mongo_connection
+
+    ok, err = check_mongo_connection()
+    return {
+        "ok": ok,
+        "database": settings.mongodb_db_name,
+        "error": err,
+    }
+
+
+@app.post("/api/health/mongo/sync")
+def mongo_sync(db: Session = Depends(get_db)):
+    from app.mongo_session import sync_all_postgres_to_mongo
+
+    counts = sync_all_postgres_to_mongo(db)
+    return {"ok": True, "synced": counts}
 
 app.include_router(api.router)
 app.include_router(accounting.router)

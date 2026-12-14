@@ -728,3 +728,1216 @@ def test_iban_mismatch_transactions_cannot_consume_receipt_matches(client: TestC
         db_dependency.close()
 
     assert [(match.transaction_id, match.status) for match in matches] == [("tx-real", "confirmed")]
+
+
+def test_volksbank_sh_statement_parsing_and_carryover_exclusion():
+    from app.services.money_tracking_service import (
+        _extract_transactions_from_text,
+        extract_statement_metadata,
+        looks_like_bank_statement,
+    )
+
+    sample_text = (
+        "Volksbank Schwarzwald-Baar eG\n"
+        "Kontoauszug 06/2026\n"
+        "IBAN: DE89370400440532013000\n"
+        "Zeitraum: 01.06.2026 - 30.06.2026\n"
+        "alter Kontostand 1.000,00 H\n"
+        "03.06. 03.06. Kundenzahlung Rechnung 101 2.500,00 H\n"
+        "10.06. 10.06. Miete Metro Immobilien 1.200,00 S\n"
+        "15.06. 15.06. Erstattung Lieferant 150,00 Н\n"
+        "Übertrag auf Blatt 2 2.450,00 H\n"
+        "Gesamtumsatz 3.850,00\n"
+        "neuer Kontostand 2.450,00 H\n"
+    )
+    assert looks_like_bank_statement(sample_text, "062026_Kontoauszug.pdf") is True
+    meta = extract_statement_metadata(sample_text, fallback_month="2026-06")
+    assert meta["iban"] == "DE89370400440532013000"
+    assert meta["opening_balance_cents"] == 100_000
+    assert meta["closing_balance_cents"] == 245_000
+
+    txs, file_iban = _extract_transactions_from_text(sample_text, fallback_month="2026-06")
+    assert file_iban == "DE89370400440532013000"
+    assert len(txs) == 3
+    assert txs[0]["date"] == "2026-06-03"
+    assert txs[0]["amount_in_cents"] == 250_000
+    assert txs[1]["amount_out_cents"] == 120_000
+    assert txs[2]["amount_in_cents"] == 15_000
+
+
+def test_ingest_statement_routes_to_statement_only_never_receipt(client: TestClient):
+    from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        ocr_rec = {
+            "raw_text": (
+                "Sparkasse\nKontoauszug 12/2026\nIBAN: DE89370400440532013000\n"
+                "alter Kontostand 500,00 H\n"
+                "05.12.2026 Shop Verkauf 250,00 H\n"
+                "neuer Kontostand 750,00 H\n"
+            ),
+            "entities": {},
+        }
+        res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id="client_auto_test",
+            file_bytes=ocr_rec["raw_text"].encode("utf-8"),
+            filename="122026_Kontoauszug.pdf",
+            ocr_record=ocr_rec,
+            document_type="Bank statements",
+            month="2026-12",
+        )
+        assert res["kind"] == "statement"
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == "client_auto_test").count() == 1
+        assert db.query(MoneyDocument).filter(MoneyDocument.client_id == "client_auto_test").count() == 0
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_register_document_blocks_bank_statement(client: TestClient):
+    resp = client.post(
+        "/api/money/documents/register",
+        json={
+            "client_id": "client_a",
+            "filename": "062026_Kontoauszug.pdf",
+            "document_type": "Receipt",
+            "vendor": "Volksbank",
+            "date": "2026-06-30",
+            "amount": "100.00",
+            "currency": "EUR",
+        },
+    )
+    assert resp.status_code == 422
+
+
+def test_zero_seed_records_and_non_monetary_masking():
+    from app.services.paddle_ocr_service import _get_default_seed_records, extract_entities_from_text
+
+    assert _get_default_seed_records() == []
+    text = (
+        "REWE Markt GmbH\n"
+        "Kontonummer: 6000434602\n"
+        "TSE-Beleg-Nr: 99887766\n"
+        "USt-IdNr: DE123456789\n"
+        "Gesamtbetrag (Brutto): 42,50 EUR\n"
+    )
+    ent = extract_entities_from_text(text, "rewe_beleg.pdf")
+    assert ent["gross_amount"] == "42.50"
+
+
+def test_volksbank_multiline_header_month_carryover_and_auto_explain_fees(client: TestClient):
+    from app.services.money_tracking_service import (
+        extract_statement_metadata,
+        ingest_bookkeeping_upload_to_money_tracking,
+    )
+
+    volksbank_text = (
+        "Volksbank Schwarzwald-Baar eG\n"
+        "Kontoauszug Nr. 6/2026\n"
+        "IBAN: DE89370400440532013000\n"
+        "alter Kontostand vom 29.05.2026 | 4.152,96 H\n"
+        "03.06. 03.06. Kundenzahlung Rechnung 201 1.000,00 H\n"
+        "15.06. 15.06. Abschluss lt. Anlage Grundpreis Kontoführung 19,57 S\n"
+        "20.06. 20.06. Finanzamt Umsatzsteuer 1.200,00 S\n"
+        "25.06. 25.06. Lieferant Metro GmbH 500,00 S\n"
+        "Übertrag auf Blatt 2 | 3.433,39 H\n"
+        "Übertrag von Blatt 1 | 3.433,39 H\n"
+        "Summe Abschlussposten 19,57 S\n"
+        "neuer Kontostand vom 30.06.2026 | 3.433,39 H\n"
+    )
+    meta = extract_statement_metadata(volksbank_text, fallback_month="2026-12")
+    assert meta["month"] == "2026-06"
+    assert meta["opening_balance_cents"] == 415_296
+    assert meta["closing_balance_cents"] == 343_339
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id="client_vb_test",
+            file_bytes=volksbank_text.encode("utf-8"),
+            filename="062026_Kontoauszug.pdf",
+            ocr_record={"raw_text": volksbank_text, "entities": {}},
+            document_type="Bank statements",
+            month="2026-12",
+        )
+        stmt = db.query(MoneyStatement).filter(MoneyStatement.id == res["statement_id"]).first()
+        assert stmt is not None
+        assert stmt.month == "2026-06"
+        assert stmt.balance_diff_cents == 0
+        assert stmt.balance_status == "verified"
+
+        txs = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == stmt.id).all()
+        assert len(txs) == 4
+        fee_tx = next(t for t in txs if "Abschluss" in t.description)
+        tax_tx = next(t for t in txs if "Finanzamt" in t.description)
+        vendor_tx = next(t for t in txs if "Metro" in t.description)
+        assert fee_tx.status == "matched"
+        assert fee_tx.explained_amount_cents == 1957
+        assert "Bank fee" in fee_tx.note
+        assert tax_tx.status == "matched"
+        assert tax_tx.explained_amount_cents == 120_000
+        assert "statutory payment" in tax_tx.note
+        assert vendor_tx.status == "unmatched"
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_reference_id_matching_internal_transfer_and_stale_alert_cleanup(client: TestClient):
+    from app.models import MoneyAccount, MoneyAlert, MoneyDocument, MoneyTransaction
+    from app.services.money_tracking_service import create_statement_from_upload, run_reconciliation_checks
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_010_refmatch"
+        # Seed an old unresolved alert from a different month (2026-01)
+        db.add(MoneyAlert(
+            client_id=cid,
+            month="2026-01",
+            type="missing_receipt",
+            severity="yellow",
+            message="Stale alert from 2026-01",
+            resolved=False,
+        ))
+        # Seed a second active bank account for internal transfer IBAN detection
+        db.add(MoneyAccount(
+            client_id=cid,
+            type="bank",
+            country="DE",
+            bank_name="Commerzbank",
+            iban="DE89370400440532013000",
+            currency="EUR",
+            active=True,
+        ))
+        # Seed a receipt whose filename carries the invoice reference RE-2026-8841
+        db.add(MoneyDocument(
+            id="doc-ref-8841",
+            client_id=cid,
+            filename="Invoice_RE-2026-8841.pdf",
+            document_type="Invoice",
+            vendor="Office Supplies",
+            date="2026-06-05",
+            amount_cents=23800,
+            currency="EUR",
+            month="2026-06",
+        ))
+        db.commit()
+
+        res = create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="262.00",
+            file_bytes=b"%PDF-1.4\nrefmatch-stmt",
+            filename="stmt_2026_06.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-10",
+                    "description": "SEPA Ueberweisung RE-2026-8841 Buerobedarf",
+                    "amount_in": "0.00",
+                    "amount_out": "238.00",
+                },
+                {
+                    "date": "2026-06-11",
+                    "description": "Geldtransit an eigenes Konto DE89370400440532013000",
+                    "amount_in": "0.00",
+                    "amount_out": "500.00",
+                },
+            ],
+            replace_existing=True,
+        )
+        assert res["balance_status"] == "verified"
+
+        run_reconciliation_checks(db, cid, month="2026-06")
+
+        # Stale 2026-01 alert must be cleared
+        old_alerts = db.query(MoneyAlert).filter(MoneyAlert.client_id == cid, MoneyAlert.month == "2026-01", MoneyAlert.resolved.is_(False)).all()
+        assert old_alerts == []
+
+        txs = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).all()
+        ref_tx = next(t for t in txs if "RE-2026-8841" in t.description)
+        xfer_tx = next(t for t in txs if "Geldtransit" in t.description)
+        assert ref_tx.status == "matched"
+        assert ref_tx.explained_amount_cents == 23800
+        assert xfer_tx.status == "matched"
+        assert xfer_tx.explained_amount_cents == 50000
+        assert "Internal account transfer" in xfer_tx.note
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_multipage_receipt_bundle_splits_and_skips_continuation_pages(client: TestClient):
+    from app.models import MoneyDocument
+    from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_011_bundle"
+        ocr_rec = {
+            "raw_text": "Page 1 Telekom 49,90 EUR\nPage 2 Seite 2 von 2 Fortsetzung\nPage 3 Shell Tankstelle 85,50 EUR",
+            "lines": [
+                {"page": 1, "text": "Telekom Deutschland GmbH"},
+                {"page": 1, "text": "Rechnungsdatum: 04.06.2026"},
+                {"page": 1, "text": "Gesamtbetrag: 49,90 EUR"},
+                {"page": 2, "text": "Seite 2 von 2"},
+                {"page": 2, "text": "Einzelverbindungsnachweis Fortsetzung"},
+                {"page": 3, "text": "Shell Deutschland GmbH"},
+                {"page": 3, "text": "Datum: 08.06.2026"},
+                {"page": 3, "text": "Summe Brutto: 85,50 EUR"},
+            ],
+            "entities": {},
+        }
+        res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"%PDF-1.4\nbundle",
+            filename="June_Receipts_Bundle.pdf",
+            ocr_record=ocr_rec,
+            document_type="Receipt",
+            month="2026-06",
+        )
+        assert res["kind"] == "documents"
+        docs = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).order_by(MoneyDocument.amount_cents.asc()).all()
+        assert len(docs) == 2
+        assert [d.amount_cents for d in docs] == [4990, 8550]
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_xlsx_and_pdf_exports_return_valid_formatted_documents(client: TestClient):
+    from app.services.money_tracking_service import create_statement_from_upload
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_012_export"
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="900.00",
+            file_bytes=b"%PDF-1.4\nexport-test",
+            filename="export_stmt.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-12",
+                    "description": "Amazon\x00EU\ufffdPurchase",
+                    "amount_in": "0.00",
+                    "amount_out": "100.00",
+                },
+            ],
+            replace_existing=True,
+        )
+    finally:
+        db.close()
+        db_dependency.close()
+
+    xlsx_resp = client.get(f"/api/money/admin/client/{cid}/export.xlsx?month=2026-06")
+    assert xlsx_resp.status_code == 200
+    assert "spreadsheetml" in xlsx_resp.headers["content-type"]
+    assert len(xlsx_resp.content) > 1000
+
+    pdf_resp = client.get(f"/api/money/admin/client/{cid}/export.pdf?month=2026-06")
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"].startswith("application/pdf")
+    assert pdf_resp.content.startswith(b"%PDF-1.4")
+    assert b"???" not in pdf_resp.content
+
+
+def test_reconciliation_prunes_carryover_rows_and_cleanup_endpoint_works(client: TestClient):
+    from app.models import MoneyAlert, MoneyDocument, MoneyStatement, MoneyTransaction
+    from app.services.money_tracking_service import create_statement_from_upload, run_reconciliation_checks
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_013_cleanup"
+        res = create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="900.00",
+            file_bytes=b"%PDF-1.4\ncleanup-test",
+            filename="cleanup_stmt.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-12",
+                    "description": "Office Depot",
+                    "amount_in": "0.00",
+                    "amount_out": "100.00",
+                },
+            ],
+            replace_existing=True,
+        )
+        stmt_id = res["id"]
+
+        # Inject a stale carryover row, a zero-amount row, and an orphaned transaction
+        db.add(MoneyTransaction(
+            statement_id=stmt_id,
+            client_id=cid,
+            date="2026-06-01",
+            description="alter Kontostand vom 29.05.2026",
+            amount_in_cents=100000,
+            amount_out_cents=0,
+            currency="EUR",
+            status="matched",
+        ))
+        db.add(MoneyTransaction(
+            statement_id=stmt_id,
+            client_id=cid,
+            date="2026-06-15",
+            description="Informational zero line",
+            amount_in_cents=0,
+            amount_out_cents=0,
+            currency="EUR",
+            status="pending",
+        ))
+        db.add(MoneyTransaction(
+            statement_id="non-existent-stmt-id",
+            client_id=cid,
+            date="2026-06-16",
+            description="Orphan row",
+            amount_in_cents=0,
+            amount_out_cents=5000,
+            currency="EUR",
+            status="unmatched",
+        ))
+        db.add(MoneyDocument(
+            client_id=cid,
+            filename="receipt.pdf",
+            document_type="Receipt",
+            vendor="Office Depot",
+            date="2026-06-12",
+            amount_cents=10000,
+            currency="EUR",
+            month="2026-06",
+        ))
+        db.commit()
+
+        # Normal cleanup removes orphan and prunes carryover/zero rows
+        clean_resp = client.post(f"/api/money/admin/client/{cid}/cleanup")
+        assert clean_resp.status_code == 200
+        clean_data = clean_resp.json()
+        assert clean_data["ok"] is True
+        assert clean_data["reset_all"] is False
+        assert clean_data["orphans_deleted"] == 1
+
+        db.expire_all()
+        rem_txs = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).all()
+        assert len(rem_txs) == 1
+        assert rem_txs[0].description == "Office Depot"
+        stmt = db.get(MoneyStatement, stmt_id)
+        assert stmt is not None
+        assert stmt.total_in_cents == 0
+        assert stmt.total_out_cents == 10000
+        assert stmt.balance_diff_cents == 0
+        assert stmt.balance_status == "verified"
+
+        # reset_all=true wipes all Money Tracking data for the client
+        reset_resp = client.post(f"/api/money/admin/client/{cid}/cleanup?reset_all=true")
+        assert reset_resp.status_code == 200
+        reset_data = reset_resp.json()
+        assert reset_data["ok"] is True
+        assert reset_data["reset_all"] is True
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == cid).count() == 0
+        assert db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).count() == 0
+        assert db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).count() == 0
+        assert db.query(MoneyAlert).filter(MoneyAlert.client_id == cid).count() == 0
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_action_request_itemized_creation_deduplication_and_auto_resolution(client: TestClient):
+    from app.models import ClientAreaRecord, MoneyTransaction
+    from app.services.money_tracking_service import create_statement_from_upload
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_014_actionreq"
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="881.00",
+            file_bytes=b"%PDF-1.4\naction-req",
+            filename="stmt_action.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-14",
+                    "description": "EURO-UEBERWEISUNG PN:412 Telekom Deutschland GmbH",
+                    "amount_in": "0.00",
+                    "amount_out": "119.00",
+                },
+            ],
+            replace_existing=True,
+        )
+        tx = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).first()
+        assert tx is not None
+
+        # Send bulk request twice for the same tx -> should deduplicate into 1 open ClientAreaRecord item
+        r1 = client.post(
+            "/api/money/admin/transactions/bulk-request",
+            json={"client_id": cid, "transaction_ids": [tx.id], "note": "Please upload invoice"},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["count"] == 1
+        assert d1["requested_items"][0]["clean_counterparty"] == "Telekom Deutschland GmbH"
+
+        r2 = client.post(
+            "/api/money/admin/transactions/bulk-request",
+            json={"client_id": cid, "transaction_ids": [tx.id], "note": "Reminder: upload invoice"},
+        )
+        assert r2.status_code == 200
+
+        open_recs = (
+            db.query(ClientAreaRecord)
+            .filter(
+                ClientAreaRecord.client_folder == cid,
+                ClientAreaRecord.area == "fibu",
+                ClientAreaRecord.record_type == "action_request",
+            )
+            .all()
+        )
+        assert len(open_recs) == 1
+        assert open_recs[0].status == "needs_information"
+        assert len(open_recs[0].data["items"]) == 1
+
+        # Marking the transaction explained triggers reconciliation -> auto-resolves the action_request
+        exp_resp = client.post(
+            f"/api/money/admin/transactions/{tx.id}/explain",
+            json={"note": "Verified by phone"},
+        )
+        assert exp_resp.status_code == 200
+
+        db.expire_all()
+        updated_rec = db.get(ClientAreaRecord, open_recs[0].id)
+        assert updated_rec is not None
+        assert updated_rec.status == "done"
+        assert updated_rec.data["items"][0]["resolved"] is True
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_bank_juni_receipt_bundle_not_statement_merges_two_page_invoice_and_matches(client: TestClient):
+    from app.models import MoneyDocument, MoneyTransaction
+    from app.services.money_tracking_service import (
+        create_statement_from_upload,
+        ingest_bookkeeping_upload_to_money_tracking,
+        looks_like_bank_statement,
+    )
+
+    assert looks_like_bank_statement("QA24 GmbH Rechnung 42,90 EUR", "Bank Juni.pdf") is False
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_015_bankjuni"
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="837.10",
+            file_bytes=b"%PDF-1.4\nbankjuni-stmt",
+            filename="Kontoauszug_2026_06.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-30",
+                    "description": "QA24 GmbH Autoteile",
+                    "amount_in": "0.00",
+                    "amount_out": "42.90",
+                },
+                {
+                    "date": "2026-06-29",
+                    "description": "Dutch Supplier BV",
+                    "amount_in": "0.00",
+                    "amount_out": "120.00",
+                },
+            ],
+            replace_existing=True,
+        )
+
+        ocr_rec = {
+            "raw_text": "Multi-page receipt bundle",
+            "pages": [
+                "Scanned with CamScanner\nQA24 GmbH\nRechnungsdatum: 30.06.2026\nHRB 12345\nGesamtbetrag: 42,90 EUR",
+                "Dutch Supplier BV\nKVK 98765432 BTW NL123456789B01\nSeite 1 von 2\nDatum: 29.06.2026\nPos 1: Consulting",
+                "Dutch Supplier BV\nSeite 2 von 2\nTotaalbedrag incl. BTW: 120,00 EUR",
+            ],
+            "entities": {},
+        }
+        res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"%PDF-1.4\nbankjuni-receipts",
+            filename="Bank Juni.pdf",
+            ocr_record=ocr_rec,
+            document_type="Receipt",
+            month="2026-06",
+            drive_file_id="drive-bank-juni-01",
+        )
+        assert res["kind"] == "documents"
+        docs = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).order_by(MoneyDocument.amount_cents.asc()).all()
+        assert len(docs) == 2
+        assert [d.amount_cents for d in docs] == [4290, 12000]
+
+        # Re-running ingestion with same drive_file_id must deduplicate instead of duplicating
+        res2 = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"%PDF-1.4\nbankjuni-receipts",
+            filename="Bank Juni.pdf",
+            ocr_record=ocr_rec,
+            document_type="Receipt",
+            month="2026-06",
+            drive_file_id="drive-bank-juni-01",
+        )
+        assert len(res2["document_ids"]) == 2
+        assert db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).count() == 2
+
+        txs = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).all()
+        assert all(t.status == "matched" for t in txs)
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_cleanup_reprocesses_zero_amount_multipage_receipt_and_gutschrift(client: TestClient):
+    from unittest.mock import patch
+    from app.models import MoneyDocument
+    from app.services.paddle_ocr_service import extract_receipt_items_from_ocr_record
+
+    # Verify Gutschrift (negative credit note) + dot-decimal + Page 1 of 2 / Page 2 of 2
+    items = extract_receipt_items_from_ocr_record(
+        {
+            "pages": [
+                "AutoParts GmbH\nGutschrift Nr. GS-2026-11\nDatum: 15.06.2026\nGesamtbetrag: 20,36 EUR",
+                "Cloud Vendor Inc.\nPage 1 of 2\nDatum: 16.06.2026\nItem A",
+                "Cloud Vendor Inc.\nPage 2 of 2\nTOTAL: 40.02 EUR",
+            ]
+        },
+        "bundle.pdf",
+    )
+    assert len(items) == 2
+    assert items[0]["amount_cents"] == -2036
+    assert items[1]["amount_cents"] == 4002
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_016_reproc"
+        db.add(MoneyDocument(
+            id="stale-zero-doc",
+            client_id=cid,
+            drive_file_id="drive-reproc-01",
+            filename="Scanned_Bundle.pdf",
+            document_type="Receipt",
+            vendor="",
+            date="2026-12-01",
+            amount_cents=0,
+            currency="EUR",
+            month="2026-12",
+        ))
+        db.commit()
+
+        fake_ocr = [{
+            "id": "ocr-reproc-01",
+            "filename": "Scanned_Bundle.pdf",
+            "client_folder": cid,
+            "raw_text": "--- PAGE 1 OF 2 ---\nTelekom GmbH\nDatum: 10.06.2026\nGesamtbetrag: 59,50 EUR\n--- PAGE 2 OF 2 ---\nShell GmbH\nDatum: 11.06.2026\nGesamtbetrag: 75,00 EUR",
+            "lines": [
+                {"page": 1, "text": "Telekom GmbH"},
+                {"page": 1, "text": "Datum: 10.06.2026"},
+                {"page": 1, "text": "Gesamtbetrag: 59,50 EUR"},
+                {"page": 2, "text": "Shell GmbH"},
+                {"page": 2, "text": "Datum: 11.06.2026"},
+                {"page": 2, "text": "Gesamtbetrag: 75,00 EUR"},
+            ],
+        }]
+        with patch("app.services.paddle_ocr_service.get_all_ocr_records", return_value=fake_ocr):
+            resp = client.post(f"/api/money/admin/client/{cid}/cleanup")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["reprocessed_documents"] == 2
+
+        db.expire_all()
+        docs = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).order_by(MoneyDocument.amount_cents.asc()).all()
+        assert len(docs) == 2
+        assert [d.amount_cents for d in docs] == [5950, 7500]
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_gross_total_priority_over_netto_and_finanzamt_notice_parsing():
+    from app.services.paddle_ocr_service import extract_receipt_items_from_ocr_record
+
+    items = extract_receipt_items_from_ocr_record(
+        {
+            "pages": [
+                # Page 1: Both Nettosumme and Gesamtbetrag -> must pick Gesamtbetrag 129,90
+                "TechShop GmbH\nDatum: 14.06.2026\nNettosumme: 109,16 €\nMwSt 19%: 20,74 €\nGesamtbetrag: 129,90 €",
+                # Page 2: Finanzamt notice with date, postmark stamp, Verlustvortrag, and Noch zu zahlen
+                "Finanzamt Berlin\nDV 06.26 0,95 Deutsche Post\nBescheid vom 12.06.2026\nFällig 12.06*\nvortragsfähiger Gewerbeverlust: 45.000,00 EUR\nNoch zu zahlen: 350,00 EUR",
+                # Page 3: Zwangsgeldfestsetzung summing multiple Zwangsgeld rows
+                "Finanzamt Hamburg\nZwangsgeldfestsetzung\nDatum: 18.06.2026\nZwangsgeld USt: 250,00 EUR\nZwangsgeld GewSt: 150,00 EUR",
+            ]
+        },
+        "mixed_receipts_and_notices.pdf",
+    )
+    assert len(items) == 3
+    assert items[0]["amount_cents"] == 12990
+    assert items[1]["amount_cents"] == 35000
+    assert items[2]["amount_cents"] == 40000
+
+
+def test_excludes_client_company_from_vendor_and_auto_confirms_strong_match(client: TestClient):
+    from app.models import MoneyDocument, MoneyTransaction
+    from app.services.money_tracking_service import create_statement_from_upload, run_reconciliation_checks
+    from app.services.paddle_ocr_service import extract_receipt_items_from_ocr_record
+
+    items = extract_receipt_items_from_ocr_record(
+        {
+            "pages": [
+                "Empfänger: Haris Logistics GmbH\nIndustriestr. 32\n65439 Flörsheim\nQA24 Autoteile GmbH\nDatum: 10.06.2026\nGesamtbetrag: 42,90 EUR"
+            ]
+        },
+        "invoice.pdf",
+        client_company_name="Haris Logistics GmbH",
+    )
+    assert items[0]["vendor"] == "QA24 Autoteile GmbH"
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_017_autoconfirm"
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="500.00",
+            closing_balance="457.10",
+            file_bytes=b"%PDF-1.4\nautoconfirm",
+            filename="stmt_auto.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-12",
+                    "description": "QA24 Autoteile",
+                    "amount_in": "0.00",
+                    "amount_out": "42.90",
+                }
+            ],
+            replace_existing=True,
+        )
+        db.add(MoneyDocument(
+            client_id=cid,
+            filename="qa24_receipt.pdf",
+            document_type="Receipt",
+            vendor="QA24 Autoteile GmbH",
+            date="2026-06-10",
+            amount_cents=4290,
+            currency="EUR",
+            month="2026-06",
+        ))
+        db.commit()
+        run_reconciliation_checks(db, cid, month="2026-06")
+        tx = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).first()
+        assert tx is not None
+        assert tx.status == "matched"
+        assert tx.explained_amount_cents == 4290
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_required_8_scenarios_repeat_unreadable_multipage_credit_part_balance_isolation(client: TestClient):
+    """Covers all 8 required scenarios in item #18:
+    1. Repeat upload (no duplicate statements/receipts, keeps genuine identical payments)
+    2. Skipped/blank page accounted for as unreadable
+    3. Multi-page invoice merged cleanly
+    4. Credit note classified as credit_note
+    5. Part payment shows calculation and remaining amount
+    6. Wrong balance flagged as mismatch
+    7. Unreadable scan flagged as Needs review and never matched on date alone
+    8. Client data separation between two clients
+    """
+    from app.models import MoneyDocument, MoneyStatement, MoneyTransaction
+    from app.services.money_tracking_service import (
+        create_statement_from_upload,
+        ingest_bookkeeping_upload_to_money_tracking,
+        run_reconciliation_checks,
+    )
+    from app.services.paddle_ocr_service import extract_receipt_items_from_ocr_record
+
+    # 2, 3, 4, 7: Page accounting (unreadable blank page), multi-page invoice, credit note
+    ocr_bundle = {
+        "pages": [
+            {"page": 1, "text": "Acme Supplies GmbH\nRechnung Nr. RE-100\nSeite 1 von 2\nDatum: 05.06.2026"},
+            {"page": 2, "text": "Seite 2 von 2\nGesamtbetrag brutto: 250,00 EUR"},
+            {"page": 3, "text": ""},  # Blank / unreadable scan
+            {"page": 4, "text": "Gutschrift Nr. GS-9\nMetro Cash & Carry\nDatum: 06.06.2026\nGesamtbetrag: -35,00 EUR"},
+        ]
+    }
+    items = extract_receipt_items_from_ocr_record(ocr_bundle, "bundle.pdf", fallback_date="2026-06-30")
+    assert len(items) == 3
+    assert items[0]["page_label"] == "p.1-2"
+    assert items[0]["doc_class"] == "invoice"
+    assert items[0]["amount_cents"] == 25000
+    assert items[1]["page"] == 3
+    assert items[1]["doc_class"] == "unreadable"
+    assert items[1]["needs_review"] is True
+    assert items[2]["doc_class"] == "credit_note"
+    assert items[2]["amount_cents"] == -3500
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid_a = "05_018_client_a"
+        cid_b = "05_018_client_b"
+
+        # 1. Repeat upload with two genuine identical payments (50.00 EUR each)
+        stmt_payload = dict(
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="500.00",
+            closing_balance="150.00",
+            file_bytes=b"%PDF-1.4\nrepeat-stmt",
+            filename="stmt_june.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {"date": "2026-06-05", "description": "Coffee Shop Card", "amount_in": "0.00", "amount_out": "50.00"},
+                {"date": "2026-06-05", "description": "Coffee Shop Card", "amount_in": "0.00", "amount_out": "50.00"},
+                {"date": "2026-06-06", "description": "Acme Supplies RE-100", "amount_in": "0.00", "amount_out": "250.00"},
+            ],
+            replace_existing=True,
+        )
+        create_statement_from_upload(db, client_id=cid_a, **stmt_payload)
+        create_statement_from_upload(db, client_id=cid_a, **stmt_payload)
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == cid_a).count() == 1
+        assert db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid_a).count() == 3
+
+        # Re-ingest receipt bundle twice for cid_a -> no duplicate MoneyDocument rows
+        ingest_bookkeeping_upload_to_money_tracking(
+            db, client_id=cid_a, file_bytes=b"bundle", filename="bundle.pdf",
+            ocr_record=ocr_bundle, document_type="receipt", drive_file_id="drive-bundle-1",
+        )
+        ingest_bookkeeping_upload_to_money_tracking(
+            db, client_id=cid_a, file_bytes=b"bundle", filename="bundle.pdf",
+            ocr_record=ocr_bundle, document_type="receipt", drive_file_id="drive-bundle-1",
+        )
+        docs_a = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid_a).all()
+        assert len(docs_a) == 3
+
+        # 5. Part payment: link a 100 EUR receipt against a 250 EUR tx
+        part_tx = db.query(MoneyTransaction).filter(
+            MoneyTransaction.client_id == cid_a,
+            MoneyTransaction.amount_out_cents == 25000,
+        ).first()
+        part_doc = MoneyDocument(
+            id="doc-part-100",
+            client_id=cid_a,
+            filename="partial_100.pdf",
+            document_type="invoice",
+            vendor="Acme Supplies GmbH",
+            date="2026-06-06",
+            amount_cents=10000,
+            currency="EUR",
+            month="2026-06",
+        )
+        db.add(part_doc)
+        db.commit()
+        res_link = client.post(
+            f"/api/money/admin/transactions/{part_tx.id}/match",
+            json={"document_id": part_doc.id, "matched_amount": "100.00"},
+        )
+        assert res_link.status_code == 200
+        detail_a = client.get(f"/api/money/admin/client/{cid_a}").json()
+        linked_row = next(t for t in detail_a["transactions"] if t["id"] == part_tx.id)
+        assert linked_row["status"] == "partial"
+        assert "Part paid" in linked_row["result_label"]
+        assert "remaining 150.00" in linked_row["result_label"]
+
+        # 7. Unreadable scan has Needs review status & never matches
+        unreadable_row = next(d for d in detail_a["documents"] if d["document_type"] == "unreadable")
+        assert unreadable_row["receipt_status"] == "Needs review"
+        assert unreadable_row["is_linked"] is False
+
+        # 6 & 8. Client B with wrong balance stays isolated from Client A
+        bad_stmt = create_statement_from_upload(
+            db,
+            client_id=cid_b,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="999.00",  # Wrong balance (should be 900.00)
+            file_bytes=b"%PDF-1.4\nbad-bal",
+            filename="bad_stmt.pdf",
+            bank_name="Sparkasse",
+            iban="DE89370400440532013000",
+            manual_transactions=[
+                {"date": "2026-06-10", "description": "Office Rent", "amount_in": "0.00", "amount_out": "100.00"}
+            ],
+            replace_existing=True,
+        )
+        assert bad_stmt["balance_status"] == "mismatch"
+        run_reconciliation_checks(db, cid_b)
+        detail_b = client.get(f"/api/money/admin/client/{cid_b}").json()
+        assert len(detail_b["statements"]) == 1
+        assert len(detail_b["documents"]) == 0
+        assert any(a["type"] == "balance_mismatch" and not a["resolved"] for a in detail_b["alerts"])
+        assert all(s["filename"] != "bad_stmt.pdf" for s in detail_a["statements"])
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_delete_entire_uploaded_statement_and_receipt_cascade(client: TestClient):
+    from app.models import ClientAreaRecord, MoneyDocument, MoneyStatement, MoneyTransaction
+    from app.services.money_tracking_service import create_statement_from_upload, ingest_bookkeeping_upload_to_money_tracking
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_019_cascade_del"
+        stmt = create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="100.00",
+            closing_balance="80.00",
+            file_bytes=b"%PDF-1.4\ncascade-stmt",
+            filename="062026_Kontoauszug.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            drive_file_id="drive-stmt-del-1",
+            manual_transactions=[
+                {"date": "2026-06-10", "description": "Coffee", "amount_in": "0.00", "amount_out": "20.00"}
+            ],
+            replace_existing=True,
+        )
+        db.add(ClientAreaRecord(
+            client_folder=cid,
+            area="fibu",
+            record_type="bookkeeping_submission",
+            status="uploaded",
+            data={"file_id": "drive-stmt-del-1", "file_name": "062026_Kontoauszug.pdf"},
+        ))
+        ocr_bundle = {
+            "pages": [
+                {"page": 1, "text": "Shop A\nDatum: 10.06.2026\nGesamtbetrag: 20,00 EUR"},
+                {"page": 2, "text": "Shop B\nDatum: 11.06.2026\nGesamtbetrag: 15,00 EUR"},
+            ]
+        }
+        ingest_bookkeeping_upload_to_money_tracking(
+            db, client_id=cid, file_bytes=b"bundle", filename="Bank Juni.pdf",
+            ocr_record=ocr_bundle, document_type="receipt", drive_file_id="drive-doc-del-1",
+        )
+        db.add(ClientAreaRecord(
+            client_folder=cid,
+            area="fibu",
+            record_type="bookkeeping_submission",
+            status="uploaded",
+            data={"file_id": "drive-doc-del-1", "file_name": "Bank Juni.pdf"},
+        ))
+        db.commit()
+
+        docs = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).all()
+        assert len(docs) == 2
+
+        # Delete entire multi-page receipt file
+        r_doc = client.delete(f"/api/money/admin/documents/{docs[0].id}?entire_file=true", headers={"x-user-role": "admin"})
+        assert r_doc.status_code == 200
+        assert r_doc.json()["deleted_count"] == 2
+        assert db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).count() == 0
+
+        # Delete uploaded statement file
+        r_stmt = client.delete(f"/api/money/admin/statements/{stmt['id']}", headers={"x-user-role": "admin"})
+        assert r_stmt.status_code == 200
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == cid).count() == 0
+        assert db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).count() == 0
+        assert db.query(ClientAreaRecord).filter(ClientAreaRecord.client_folder == cid, ClientAreaRecord.area == "fibu").count() == 0
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_strict_statement_classification_mutual_exclusivity_and_iban_mismatch_guard(client: TestClient):
+    from app.models import MoneyAccount, MoneyDocument, MoneyStatement
+    from app.services.money_tracking_service import (
+        ingest_bookkeeping_upload_to_money_tracking,
+        looks_like_bank_statement,
+    )
+
+    # Receipt bundle named "04_Bankbelege I.pdf" with invoice markers must NOT classify as bank statement
+    invoice_text = "REWE Markt GmbH\nRechnung Nr: 9912\nNettobetrag: 84,03 EUR\nMwSt 19%: 15,97 EUR\nGesamtbetrag: 100,00 EUR"
+    assert looks_like_bank_statement(invoice_text, "04_Bankbelege I.pdf") is False
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_020_iban_guard"
+        # Mutual exclusivity: upload as statement first, then re-ingest same drive_file_id as receipt
+        ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"%PDF-1.4\n",
+            filename="04_Bankbelege I.pdf",
+            ocr_record={"raw_text": invoice_text, "pages": [{"page": 1, "text": invoice_text}]},
+            document_type="Receipt",
+            month="2026-06",
+            drive_file_id="drive-excl-1",
+        )
+        assert db.query(MoneyDocument).filter(MoneyDocument.client_id == cid, MoneyDocument.drive_file_id == "drive-excl-1").count() == 1
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == cid, MoneyStatement.drive_file_id == "drive-excl-1").count() == 0
+
+        # IBAN mismatch guard: statement header IBAN != expected_iban -> returns iban_mismatch, creates NO statement or account
+        stmt_text = (
+            "Sparkasse Musterstadt\n"
+            "Kontoauszug Nr. 6/2026\n"
+            "IBAN: DE89 3704 0044 0532 0130 00\n"
+            "alter Kontostand vom 29.05.2026 | 100,00 H\n"
+            "neuer Kontostand vom 30.06.2026 | 100,00 H\n"
+        )
+        # Rule 4: New valid IBAN auto-creates a separate account marked needs_admin_check ("New, please check")
+        new_acc_res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=stmt_text.encode("utf-8"),
+            filename="other_stmt.pdf",
+            ocr_record={"raw_text": stmt_text},
+            document_type="Bank statement",
+            document_group="bank_statement",
+            month="2026-06",
+            drive_file_id="drive-new-acct-1",
+            expected_iban="DE69501900006000434602",
+        )
+        assert new_acc_res["status"] == "new_account_created"
+        assert new_acc_res["iban"] == "DE89370400440532013000"
+        new_acct = db.query(MoneyAccount).filter(MoneyAccount.client_id == cid, MoneyAccount.iban == "DE89370400440532013000").first()
+        assert new_acct is not None
+        assert new_acct.needs_admin_check is True
+
+        # Admin approve endpoint clears needs_admin_check
+        app_resp = client.post(f"/api/money/admin/accounts/{new_acct.id}/approve")
+        assert app_resp.status_code == 200
+        db.expire_all()
+        assert db.get(MoneyAccount, new_acct.id).needs_admin_check is False
+
+        # Rule 3: Same IBAN again with identical bytes skips duplicate statement
+        dup_res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=stmt_text.encode("utf-8"),
+            filename="other_stmt_copy.pdf",
+            ocr_record={"raw_text": stmt_text},
+            document_type="Bank statement",
+            document_group="bank_statement",
+            month="2026-06",
+            drive_file_id="drive-new-acct-2",
+        )
+        assert dup_res["status"] == "duplicate_skipped"
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == cid).count() == 1
+
+        # Rule 5: Unreadable/missing IBAN never guesses another account
+        unreadable_res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"Kontoauszug ohne IBAN\nalter Kontostand vom 29.05.2026 | 10,00 H",
+            filename="no_iban_stmt.pdf",
+            ocr_record={"raw_text": "Kontoauszug ohne IBAN\nalter Kontostand vom 29.05.2026 | 10,00 H"},
+            document_type="Bank statement",
+            document_group="bank_statement",
+            month="2026-06",
+            drive_file_id="drive-no-iban-1",
+        )
+        assert unreadable_res["status"] == "iban_unreadable"
+
+        # Rule 6: IBAN already owned by another client flags cross_client_iban without exposing other client's details
+        other_cid = "05_022_other_owner"
+        cross_res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=other_cid,
+            file_bytes=stmt_text.encode("utf-8"),
+            filename="cross_stmt.pdf",
+            ocr_record={"raw_text": stmt_text},
+            document_type="Bank statement",
+            document_group="bank_statement",
+            month="2026-06",
+            drive_file_id="drive-cross-1",
+        )
+        assert cross_res["status"] == "cross_client_iban"
+        assert cid not in cross_res["message"]
+
+        # Rule 8: Cash has no IBAN and stays in Cash Book
+        cash_res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"Kassenbuch Juni 2026\n10.06.2026 Barverkauf 50,00 H",
+            filename="Kassenbuch_2026_06.pdf",
+            ocr_record={"raw_text": "Kassenbuch Juni 2026\n10.06.2026 Barverkauf 50,00 H"},
+            document_type="Cash statement",
+            document_group="cash_statement",
+            month="2026-06",
+            drive_file_id="drive-cash-1",
+        )
+        assert cash_res["kind"] == "statement"
+        assert cash_res["iban"] == ""
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_reconciliation_pdf_report_filters_provisional_versions_and_totals(client: TestClient):
+    from app.models import ClientAreaRecord, MoneyDocument
+    from app.services.money_tracking_service import create_statement_from_upload
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_021_pdf_report"
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="850.00",
+            file_bytes=b"%PDF-1.4\npdf-rep-june",
+            filename="stmt_2026_06.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-06-10",
+                    "description": "Müller GmbH --- ???? Bürobedarf",
+                    "counterparty": "Müller GmbH",
+                    "amount_in": "0.00",
+                    "amount_out": "150.00",
+                }
+            ],
+            replace_existing=True,
+        )
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-05",
+            currency="EUR",
+            opening_balance="500.00",
+            closing_balance="400.00",
+            file_bytes=b"%PDF-1.4\npdf-rep-may",
+            filename="stmt_2026_05.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {
+                    "date": "2026-05-12",
+                    "description": "May Only Expense",
+                    "counterparty": "May Vendor",
+                    "amount_in": "0.00",
+                    "amount_out": "100.00",
+                }
+            ],
+            replace_existing=True,
+        )
+        # Add a processing file record so report is Provisional
+        proc_rec = ClientAreaRecord(
+            client_folder=cid,
+            area="fibu",
+            record_type="bookkeeping_submission",
+            status="checking",
+            data={"file_id": "drive-proc-1", "file_name": "pending_scan.pdf"},
+        )
+        db.add(proc_rec)
+        db.commit()
+
+        screen_june = client.get(f"/api/money/admin/client/{cid}?month=2026-06&iban=DE69501900006000434602&type=bank").json()
+        assert screen_june["is_provisional"] is True
+        assert screen_june["summary"]["total_out"] == "150.00"
+
+        pdf_1 = client.get(
+            f"/api/money/admin/client/{cid}/export.pdf?month=2026-06&iban=DE69501900006000434602&type=bank&tz=Europe/Berlin"
+        )
+        assert pdf_1.status_code == 200
+        assert pdf_1.headers["x-money-provisional"] == "1"
+        v1 = pdf_1.headers["x-money-data-version"]
+        assert v1 == screen_june["data_version"]
+        body_1 = pdf_1.content
+        assert b"PROVISIONAL" in body_1
+        assert b"DE69501900006000434602" in body_1
+        assert b"150.00" in body_1
+        assert b"May Vendor" not in body_1  # Month filter respected
+        assert b"????" not in body_1
+        assert b"---" not in body_1
+        assert b"Actions Needed" in body_1
+
+        # Complete processing + add a new receipt -> version must change and appear in next PDF
+        proc_rec.status = "done"
+        db.add(MoneyDocument(
+            client_id=cid,
+            filename="new_upload_june.pdf",
+            document_type="invoice",
+            vendor="Müller GmbH",
+            date="2026-06-10",
+            amount_cents=15000,
+            currency="EUR",
+            month="2026-06",
+        ))
+        db.commit()
+
+        pdf_2 = client.get(f"/api/money/admin/client/{cid}/export.pdf?month=2026-06")
+        assert pdf_2.status_code == 200
+        assert pdf_2.headers["x-money-provisional"] == "0"
+        v2 = pdf_2.headers["x-money-data-version"]
+        assert v2 != v1
+        assert b"new_upload_june.pdf" in pdf_2.content
+    finally:
+        db.close()
+        db_dependency.close()

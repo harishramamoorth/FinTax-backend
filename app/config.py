@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=env_file_to_use, extra="ignore")
 
     database_url: str = "sqlite:///fintax.db"
+    mongodb_uri: str = ""
+    mongodb_db_name: str = "fintax"
     jwt_secret: SecretStr | None = None
     drive_root_folder_id: str = "1gNpZBYmwJcgBWYbNVNwLDqGY2KmrQBqC"  # ID of "02_Project_Two_Project"
     timezone: str = "Asia/Kolkata"

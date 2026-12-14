@@ -8,14 +8,16 @@ from decimal import Decimal, InvalidOperation
 from sqlalchemy import and_, func
 import textwrap
 
+import hashlib
 import io
 import json
 import logging
 import os
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Security, UploadFile
 from fastapi.responses import StreamingResponse
@@ -44,6 +46,7 @@ from app.services.money_tracking_service import (
     extract_transactions_from_file,
     find_duplicate_statement,
     from_cents,
+    looks_like_bank_statement,
     normalize_iban,
     run_reconciliation_checks,
     serialize_statement,
@@ -122,6 +125,8 @@ def _safe_filename(value: str) -> str:
 
 def register_money_document_body(payload, scoped_client: str, db: Session):
     """Body of register_money_document after `scoped_client = _resolve_client_scope(...)`."""
+    if looks_like_bank_statement("", payload.filename or "") or "statement" in (payload.document_type or "").lower():
+        raise HTTPException(422, "Bank or cash statements must be uploaded as statements, not registered as receipts.")
     if payload.drive_file_id:
         existing = (
             db.query(MoneyDocument)
@@ -171,26 +176,547 @@ def _num(value: Any) -> Any:
         return value
 
 
-def _add_sheet_rows(ws, header: list[str], rows: list[list[Any]], money_cols: frozenset[int] = frozenset()) -> None:
-    from openpyxl.styles import Font
+def _sanitize_export_text(value: Any) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f\ufffd]+", " ", str(value or ""))
+    # Remove OCR placeholder question-mark runs ("????") and separator lines ("---", "===", "___")
+    cleaned = re.sub(r"\?{2,}", " ", cleaned)
+    cleaned = re.sub(r"[-_=*~|]{3,}", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _dedup_reference_text(payee: Any, description: Any) -> str:
+    """Clean reference text without repeating the payee name or duplicate clauses."""
+    p = _sanitize_export_text(payee)
+    d = _sanitize_export_text(description)
+    if not d:
+        return ""
+    if p and d.lower() == p.lower():
+        return ""
+    if p and d.lower().startswith(p.lower()):
+        trimmed = d[len(p):].lstrip(" -·:,|/")
+        if trimmed:
+            d = trimmed
+    # Collapse repeated adjacent chunks separated by pipes/slashes/double spaces
+    parts = [part.strip() for part in re.split(r"\s+\|\s+|\s+—\s+", d) if part.strip()]
+    seen: list[str] = []
+    for part in parts:
+        if not any(part.lower() == s.lower() for s in seen):
+            seen.append(part)
+    return " · ".join(seen) if seen else d
+
+
+def _add_sheet_rows(
+    ws,
+    header: list[str],
+    rows: list[list[Any]],
+    money_cols: frozenset[int] = frozenset(),
+    sum_cols: frozenset[int] = frozenset(),
+    status_cols: frozenset[int] = frozenset(),
+) -> None:
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
 
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=10)
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+    green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+    red_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    amber_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    thin_side = Side(border_style="thin", color="CBD5E1")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
     ws.append(header)
+    ws.row_dimensions[1].height = 24
     for cell in ws[1]:
-        cell.font = Font(bold=True)
-    for row in rows:
-        ws.append([_num(v) if i in money_cols else v for i, v in enumerate(row)])
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(vertical="center", horizontal="left")
+        cell.border = cell_border
+
+    for r_idx, row in enumerate(rows, start=2):
+        converted = []
+        for i, v in enumerate(row):
+            if i in money_cols:
+                converted.append(_num(v))
+            elif isinstance(v, str):
+                converted.append(_sanitize_export_text(v))
+            else:
+                converted.append(v)
+        ws.append(converted)
+        is_zebra = (r_idx % 2) == 1
         for cell in ws[ws.max_row]:
+            col_idx = cell.column - 1
+            cell.border = cell_border
             if isinstance(cell.value, str) and cell.value.startswith("="):
                 cell.data_type = "s"  # never let bank text run as an Excel formula
-            elif (cell.column - 1) in money_cols and isinstance(cell.value, (int, float)):
-                cell.number_format = "#,##0.00"
+            elif col_idx in money_cols and isinstance(cell.value, (int, float)):
+                cell.number_format = '#,##0.00 "€"'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                cell.alignment = Alignment(vertical="center")
+
+            if col_idx in status_cols:
+                sval = str(cell.value or "").strip().lower()
+                if sval in ("verified", "matched", "all matched", "complete"):
+                    cell.fill = green_fill
+                    cell.font = Font(bold=True, color="166534")
+                elif sval in ("unmatched", "mismatch", "action needed", "check mismatch"):
+                    cell.fill = red_fill
+                    cell.font = Font(bold=True, color="991B1B")
+                elif sval in ("partial", "pending", "waiting for upload"):
+                    cell.fill = amber_fill
+                    cell.font = Font(bold=True, color="92400E")
+            elif is_zebra:
+                cell.fill = zebra_fill
+
+    if sum_cols and rows:
+        last_data_row = len(rows) + 1
+        total_row = []
+        for i in range(len(header)):
+            if i == 0:
+                total_row.append("TOTAL")
+            elif i in sum_cols:
+                col_ltr = get_column_letter(i + 1)
+                total_row.append(f"=SUM({col_ltr}2:{col_ltr}{last_data_row})")
+            else:
+                total_row.append("")
+        ws.append(total_row)
+        ws.row_dimensions[ws.max_row].height = 22
+        for cell in ws[ws.max_row]:
+            cell.fill = total_fill
+            cell.font = Font(bold=True, color="0F172A")
+            cell.border = cell_border
+            if (cell.column - 1) in sum_cols:
+                cell.number_format = '#,##0.00 "€"'
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+
     ws.freeze_panes = "A2"
     if rows:
-        ws.auto_filter.ref = ws.dimensions
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(header))}{len(rows) + 1}"
     for idx, col in enumerate(ws.columns, start=1):
-        longest = max((len(str(c.value)) for c in col if c.value is not None), default=8)
-        ws.column_dimensions[get_column_letter(idx)].width = min(max(10, longest + 2), 60)
+        longest = max((len(str(c.value)) for c in col if c.value is not None and not str(c.value).startswith("=")), default=10)
+        ws.column_dimensions[get_column_letter(idx)].width = min(max(12, longest + 3), 95)
+
+
+def _build_structured_reconciliation_pdf(
+    client_id: str,
+    month: str | None,
+    detail: dict[str, Any],
+    iban: str | None = None,
+    stmt_type: str | None = None,
+    tz_name: str = "Europe/Berlin",
+) -> bytes:
+    """Build a multi-page structured PDF reconciliation report with Page 1 summary/actions, bordered tables, and page footers."""
+    page_w, page_h, margin = 595, 842, 36
+    content_w = page_w - 2 * margin
+    pages_ops: list[list[str]] = [[]]
+    y = page_h - margin
+
+    def _esc(text: Any) -> str:
+        s = _sanitize_export_text(text)
+        s = s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        return s.encode("cp1252", errors="replace").decode("latin1")
+
+    def _new_page() -> None:
+        nonlocal y
+        pages_ops.append([])
+        y = page_h - margin
+
+    def _ensure_space(need_h: float) -> None:
+        if y - need_h < margin + 28:
+            _new_page()
+
+    def _rect(x: float, top_y: float, w: float, h: float, fill_rgb: tuple[float, float, float] | None = None, stroke_rgb: tuple[float, float, float] | None = None) -> None:
+        op = ""
+        if fill_rgb:
+            op += f"{fill_rgb[0]:.3f} {fill_rgb[1]:.3f} {fill_rgb[2]:.3f} rg "
+        if stroke_rgb:
+            op += f"{stroke_rgb[0]:.3f} {stroke_rgb[1]:.3f} {stroke_rgb[2]:.3f} RG 0.5 w "
+        cmd = "B" if (fill_rgb and stroke_rgb) else ("f" if fill_rgb else "S")
+        pages_ops[-1].append(f"{op}{x:.1f} {top_y - h:.1f} {w:.1f} {h:.1f} re {cmd}")
+
+    def _txt(x: float, baseline_y: float, text: Any, size: float = 8.5, bold: bool = False, rgb: tuple[float, float, float] = (0.06, 0.09, 0.16)) -> None:
+        font = "/F2" if bold else "/F1"
+        pages_ops[-1].append(
+            f"BT {font} {size:.1f} Tf {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} rg {x:.1f} {baseline_y:.1f} Td ({_esc(text)}) Tj ET"
+        )
+
+    def _section_title(title: str) -> None:
+        nonlocal y
+        _ensure_space(28)
+        y -= 10
+        _txt(margin, y, title, size=10.5, bold=True, rgb=(0.12, 0.16, 0.23))
+        y -= 6
+        pages_ops[-1].append(f"0.80 0.84 0.88 RG 0.7 w {margin} {y:.1f} m {page_w - margin} {y:.1f} l S")
+        y -= 10
+
+    def _wrap_text(text: Any, max_chars: int) -> list[str]:
+        s = _sanitize_export_text(text)
+        if not s:
+            return [""]
+        words = s.split(" ")
+        lines: list[str] = []
+        cur = ""
+        for w in words:
+            if len(w) > max_chars:
+                if cur:
+                    lines.append(cur)
+                    cur = ""
+                for i in range(0, len(w), max_chars):
+                    lines.append(w[i:i + max_chars])
+            elif not cur:
+                cur = w
+            elif len(cur) + 1 + len(w) <= max_chars:
+                cur = f"{cur} {w}"
+            else:
+                lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        return lines or [""]
+
+    def _draw_table(headers: list[str], col_widths: list[float], rows: list[list[str]], row_h: float = 15) -> None:
+        nonlocal y
+        def _draw_hdr() -> None:
+            nonlocal y
+            _ensure_space(row_h + 18)
+            _rect(margin, y, content_w, row_h + 2, fill_rgb=(0.118, 0.161, 0.231))
+            cx = margin + 4
+            for h_txt, cw in zip(headers, col_widths):
+                _txt(cx, y - row_h + 4, h_txt, size=7.6, bold=True, rgb=(1, 1, 1))
+                cx += cw
+            y -= (row_h + 2)
+
+        _draw_hdr()
+        for idx, r in enumerate(rows):
+            wrapped_cols = [
+                _wrap_text(val, max(6, int((cw - 6) / 4.2)))
+                for val, cw in zip(r, col_widths)
+            ]
+            line_count = max(1, max(len(c) for c in wrapped_cols))
+            actual_h = max(row_h, line_count * 10.2 + 5)
+            if y - actual_h < margin + 28:
+                _new_page()
+                _draw_hdr()
+            fill = (0.973, 0.980, 0.988) if idx % 2 == 1 else (1, 1, 1)
+            _rect(margin, y, content_w, actual_h, fill_rgb=fill, stroke_rgb=(0.88, 0.90, 0.93))
+            cx = margin + 4
+            for col_lines, cw in zip(wrapped_cols, col_widths):
+                for li, line_txt in enumerate(col_lines):
+                    _txt(cx, y - 10.2 - (li * 10.2), line_txt, size=7.3, bold=False, rgb=(0.12, 0.16, 0.23))
+                cx += cw
+            y -= actual_h
+
+    # Export timestamp with timezone & data version
+    try:
+        tz_obj = ZoneInfo(tz_name or "Europe/Berlin")
+    except Exception:
+        tz_obj = timezone.utc
+    now_local = datetime.now(timezone.utc).astimezone(tz_obj)
+    tz_label = now_local.tzname() or tz_name or "UTC"
+    export_dt = f"{now_local.strftime('%Y-%m-%d %H:%M')} {tz_label}"
+    today_iso = now_local.strftime("%Y-%m-%d")
+
+    s = detail["summary"]
+    cur = detail.get("currency") or "EUR"
+    stmts = detail.get("statements") or []
+    accounts = detail.get("accounts") or []
+    all_tx = detail.get("transactions") or []
+    all_docs = detail.get("documents") or []
+    notices = detail.get("notices") or []
+    open_alerts = [a for a in (detail.get("alerts") or []) if not a.get("resolved")]
+    is_provisional = bool(detail.get("is_provisional"))
+    proc_count = int(detail.get("processing_files_count") or 0)
+    data_ver = detail.get("data_version") or "live"
+    client_display = detail.get("client_name") or client_id
+
+    # Derive account holder, bank name, full IBAN, statement month vs quarterly closing period
+    holders = sorted({str(st.get("custodian") or a.get("custodian") or "").strip() for st in stmts for a in (accounts or [{}]) if (st.get("custodian") or a.get("custodian"))})
+    holder_str = ", ".join(holders) if holders else client_display
+    bank_names = sorted({str(st.get("bank_name") or st.get("cash_method") or a.get("bank_name") or "").strip() for st in stmts for a in (accounts or [{}]) if (st.get("bank_name") or st.get("cash_method") or a.get("bank_name"))})
+    bank_str = ", ".join(bank_names) if bank_names else "All Accounts"
+    ibans = sorted({str(st.get("iban") or a.get("iban") or "").strip() for st in stmts for a in (accounts or [{}]) if (st.get("iban") or a.get("iban"))})
+    iban_str = (iban if iban and iban != "all" else (", ".join(ibans) if ibans else "—"))
+    stmt_months = sorted({str(st.get("month") or "").strip() for st in stmts if st.get("month")})
+    stmt_month_str = month if (month and month != "all") else (", ".join(stmt_months) if stmt_months else "All Months")
+    quarter_periods = sorted({
+        f"{st.get('period_from')}..{st.get('period_to')}"
+        for st in stmts
+        if st.get("period_from") and st.get("period_to") and (
+            st.get("period_from", "")[:7] != st.get("period_to", "")[:7]
+            or "quartal" in str(st.get("filename") or "").lower()
+            or "abschluss" in str(st.get("filename") or "").lower()
+        )
+    })
+    quarter_str = ", ".join(quarter_periods) if quarter_periods else "Separate (None)"
+    filter_desc = f"Month: {stmt_month_str} | IBAN: {iban if (iban and iban != 'all') else 'All'} | Scope: {stmt_type if (stmt_type and stmt_type != 'all') else 'Bank & Cash'}"
+
+    # a) Page 1 Header Banner
+    banner_title = "FinTax Reconciliation Report [PROVISIONAL]" if is_provisional else "FinTax Reconciliation Report"
+    _rect(margin, y, content_w, 72, fill_rgb=(0.118, 0.161, 0.231))
+    _txt(margin + 12, y - 19, banner_title, size=13.5, bold=True, rgb=(1, 1, 1))
+    _txt(
+        margin + 12,
+        y - 35,
+        f"Client: {client_display} ({client_id})  |  Holder: {holder_str}  |  Health: {detail.get('health', '')}",
+        size=8.0,
+        rgb=(0.90, 0.93, 0.98),
+    )
+    _txt(
+        margin + 12,
+        y - 49,
+        f"Bank: {bank_str}  |  Full IBAN: {iban_str}  |  Statement Month: {stmt_month_str}  |  Quarterly Closing: {quarter_str}",
+        size=7.7,
+        rgb=(0.82, 0.87, 0.95),
+    )
+    _txt(
+        margin + 12,
+        y - 63,
+        f"{filter_desc}  |  Exported: {export_dt}  |  Version: v-{data_ver}",
+        size=7.4,
+        rgb=(0.76, 0.82, 0.91),
+    )
+    y -= 80
+
+    if is_provisional:
+        _rect(margin, y, content_w, 22, fill_rgb=(0.996, 0.953, 0.780), stroke_rgb=(0.851, 0.467, 0.024))
+        _txt(
+            margin + 8,
+            y - 14,
+            f"PROVISIONAL REPORT: {proc_count} file(s) still processing. Totals may change once OCR and matching finish.",
+            size=7.8,
+            bold=True,
+            rgb=(0.573, 0.251, 0.055),
+        )
+        y -= 28
+
+    # b) Page 1 Financial Summary (Opening, Closing, In, Out, Matched, Explained, Missing, Coverage)
+    _section_title("1. Financial Summary")
+    reportable_stmts = [st for st in stmts if not (st.get("type") == "bank" and st.get("iban_mismatch"))]
+    open_sum = sum(Decimal(str(st.get("opening_balance") or "0")) for st in reportable_stmts)
+    close_sum = sum(Decimal(str(st.get("closing_balance") or "0")) for st in reportable_stmts)
+    try:
+        net_val = Decimal(str(s["total_in"])) - Decimal(str(s["total_out"]))
+    except Exception:
+        net_val = Decimal("0.00")
+    _draw_table(
+        ["Opening -> Closing", "Money In / Out (Net)", "Matched to Receipt", "Explained Only", "Missing Proof", "Coverage"],
+        [105, 118, 86, 76, 76, 62],
+        [[
+            f"{open_sum:,.2f} -> {close_sum:,.2f} {cur}",
+            f"+{s['total_in']} / -{s['total_out']} (Net {net_val:,.2f}) {cur}",
+            f"{s.get('receipt_matched', s['documented'])} {cur}",
+            f"{s.get('explained_only', '0.00')} {cur}",
+            f"{s['unexplained']} {cur}",
+            f"{s['progress_pct']}%",
+        ]],
+        row_h=18,
+    )
+
+    # Page 1 Actions Needed summary box
+    open_tx = [t for t in all_tx if t["status"] in ("unmatched", "partial")]
+    wrong_client_cnt = sum(1 for a in open_alerts if "wrong_client" in str(a.get("type") or "") or "wrong client" in str(a.get("message") or "").lower())
+    incomplete_cnt = sum(1 for d in all_docs if str(d.get("receipt_status") or "").lower() == "incomplete")
+    unreadable_cnt = sum(1 for d in all_docs if str(d.get("document_type") or "").lower() == "unreadable" or str(d.get("receipt_status") or "").lower() == "needs review")
+    overdue_cnt = sum(1 for n in notices if n.get("due_date") and str(n.get("due_date")) < today_iso)
+    _section_title("2. Actions Needed (Page 1 Overview)")
+    _draw_table(
+        ["Missing Receipts", "Open Alerts", "Incomplete / Unreadable", "Wrong Client Flags", "Notices & Overdue"],
+        [105, 95, 118, 100, 105],
+        [[
+            f"{len(open_tx)} tx ({s['unexplained']} {cur})",
+            f"{len(open_alerts)} alert(s)",
+            f"{incomplete_cnt} incomplete · {unreadable_cnt} review",
+            f"{wrong_client_cnt} flag(s)",
+            f"{len(notices)} notice(s) · {overdue_cnt} overdue",
+        ]],
+        row_h=16,
+    )
+
+    # c) Statement Verification Table (full IBAN & account holder)
+    _section_title(f"3. Account & Statement Verification ({len(stmts)})")
+    stmt_rows = [
+        [
+            st.get("bank_name") or st.get("cash_method") or st.get("type", ""),
+            f"{st.get('iban') or ''} {('Holder: ' + st.get('custodian')) if st.get('custodian') else ''}".strip(),
+            f"{st.get('month', '')} {('(' + st.get('period_from', '') + '..' + st.get('period_to', '') + ')') if st.get('period_from') else ''}".strip(),
+            st.get("opening_balance", "0.00"),
+            st.get("total_in", "0.00"),
+            st.get("total_out", "0.00"),
+            st.get("closing_balance", "0.00"),
+            st.get("balance_diff", "0.00"),
+            "Verified" if st.get("balance_status") == "verified" else "Mismatch",
+        ]
+        for st in stmts
+    ] or [["No statements uploaded", "", "", "", "", "", "", "", ""]]
+    _draw_table(
+        ["Bank / Account", "Full IBAN & Holder", "Statement Period", "Opening", "In", "Out", "Closing", "Diff", "Status"],
+        [75, 108, 66, 46, 46, 46, 46, 40, 50],
+        stmt_rows,
+    )
+
+    # d) All Transactions with Booking Date, Value Date, Payee, Deduplicated Reference, Amount, Result & Receipt Page
+    _section_title(f"4. All Transactions ({len(all_tx)})")
+    all_tx_rows = []
+    for t in all_tx:
+        payee = _sanitize_export_text(t.get("counterparty") or "")
+        ref_clean = _dedup_reference_text(payee, t.get("description") or "")
+        amt_str = f"+{t.get('amount_in', '0.00')}" if float(t.get("amount_in") or 0) > 0 else f"-{t.get('amount_out', '0.00')}"
+        linked = t.get("linked_documents") or []
+        receipt_pg = ", ".join(
+            _sanitize_export_text(ld.get("filename") or ld.get("document_id") or "")
+            for ld in linked
+            if ld.get("filename") or ld.get("document_id")
+        ) or "—"
+        b_date = t.get("booking_date") or t.get("date") or ""
+        v_date = t.get("value_date") or t.get("date") or ""
+        all_tx_rows.append([
+            b_date,
+            v_date,
+            payee or "—",
+            ref_clean or "—",
+            f"{amt_str} {t.get('currency', cur)}",
+            t.get("result_label") or t.get("status", ""),
+            receipt_pg,
+        ])
+    if not all_tx_rows:
+        all_tx_rows = [["—", "—", "No transactions recorded.", "—", "0.00", "", "—"]]
+    _draw_table(
+        ["Booking", "Value", "Payee", "Reference", "Amount", "Result", "Receipt / Page"],
+        [52, 52, 86, 128, 56, 79, 70],
+        all_tx_rows,
+    )
+
+    # e) Short Missing Receipt List (Date, Payee, Short Reference, Amount, What to Upload)
+    _section_title(f"5. Missing Receipt List ({len(open_tx)})")
+    tx_rows = []
+    for t in open_tx:
+        payee = _sanitize_export_text(t.get("counterparty") or "") or "—"
+        short_ref = _dedup_reference_text(payee, t.get("description") or "")[:65]
+        what = (
+            "Upload remaining partial receipt"
+            if t.get("status") == "partial"
+            else "Upload invoice / receipt"
+        )
+        tx_rows.append([
+            t.get("date", ""),
+            payee,
+            short_ref or "—",
+            f"{t.get('difference') or t.get('amount_out', '0.00')} {t.get('currency', cur)}",
+            what,
+        ])
+    if not tx_rows:
+        tx_rows = [["—", "All expenses matched or explained.", "—", "0.00", "None"]]
+    _draw_table(
+        ["Date", "Payee", "Short Reference", "Amount Missing", "What to Upload"],
+        [54, 112, 165, 72, 120],
+        tx_rows,
+    )
+
+    # f) Receipts & Invoices (multi-page invoice counted once, Incomplete flagged)
+    _section_title(f"6. Receipts & Invoices ({len(all_docs)})")
+    doc_rows = [
+        [
+            d.get("filename", ""),
+            d.get("document_type", ""),
+            d.get("vendor", "") or "—",
+            d.get("date", "") or "—",
+            ("—" if str(d.get("receipt_status") or "").lower() == "incomplete" and float(d.get("amount") or 0) == 0 else f"{d.get('amount', '0.00')} {d.get('currency', cur)}"),
+            d.get("receipt_status") or ("Matched" if d.get("is_linked") else "Waiting for statement"),
+        ]
+        for d in all_docs
+    ] or [["No receipts uploaded", "", "", "", "", ""]]
+    _draw_table(
+        ["File & Page(s)", "Type", "Vendor / Seller", "Date", "Amount", "Status"],
+        [120, 62, 128, 56, 62, 95],
+        doc_rows,
+    )
+
+    # g) Separate Reminders & Official Notices (positive amount owed & due date)
+    _section_title(f"7. Official Notices, Reminders & Court Documents ({len(notices)})")
+    notice_rows = []
+    for n in notices:
+        try:
+            pos_amt = f"{abs(Decimal(str(n.get('amount') or '0'))):,.2f} {n.get('currency', cur)}"
+        except Exception:
+            pos_amt = f"{n.get('amount', '0.00')} {n.get('currency', cur)}"
+        due = str(n.get("due_date") or "").strip()
+        due_label = f"{due} (OVERDUE)" if (due and due < today_iso) else (due or "—")
+        notice_rows.append([
+            n.get("filename", ""),
+            n.get("document_type", ""),
+            n.get("vendor", "") or "—",
+            due_label,
+            pos_amt,
+        ])
+    if not notice_rows:
+        notice_rows = [["No notices or reminders", "", "", "", ""]]
+    _draw_table(
+        ["File", "Classification", "Issuer", "Due Date", "Amount Owed"],
+        [145, 80, 140, 88, 70],
+        notice_rows,
+    )
+
+    # h) Alerts & Review Items (wrong client, incomplete, unreadable, overdue, missing statement)
+    _section_title(f"8. Alerts & Review Items ({len(open_alerts)})")
+    if not open_alerts:
+        _ensure_space(18)
+        _txt(margin + 4, y - 10, "No open alerts. All statements and transactions are reconciled.", size=8.5, rgb=(0.09, 0.45, 0.25))
+        y -= 18
+    else:
+        alert_rows = [
+            [
+                str(al.get("severity") or "info").upper(),
+                str(al.get("type") or "").replace("_", " "),
+                str(al.get("month") or "—"),
+                _sanitize_export_text(al.get("message") or ""),
+            ]
+            for al in open_alerts[:120]
+        ]
+        _draw_table(
+            ["Severity", "Category", "Month", "Details"],
+            [52, 95, 56, 320],
+            alert_rows,
+        )
+
+    total_pages = len(pages_ops)
+    objects: list[bytes] = [
+        b"",
+        b"",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
+    ]
+    kids: list[str] = []
+    for idx, ops in enumerate(pages_ops, start=1):
+        footer = (
+            f"BT /F1 7.3 Tf 0.45 0.50 0.58 rg {margin} 20 Td "
+            f"(FinTax Reconciliation Report - {_esc(client_display)} | v-{_esc(data_ver)} | {_esc(export_dt)} | Page {idx} of {total_pages}) Tj ET"
+        )
+        stream_bytes = ("\n".join(ops + [footer])).encode("latin1", errors="replace")
+        page_id = 5 + 2 * (idx - 1)
+        content_id = page_id + 1
+        kids.append(f"{page_id} 0 R")
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>".encode()
+        )
+        objects.append(f"<< /Length {len(stream_bytes)} >>\nstream\n".encode() + stream_bytes + b"\nendstream")
+
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
+    objects[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {total_pages} >>".encode()
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for n, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{n} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF".encode())
+    return bytes(out)
 
 
 def _build_pdf(lines: list[str]) -> bytes:
@@ -651,6 +1177,8 @@ def register_money_document(
     db: Session = Depends(get_db),
 ):
     scoped_client = _resolve_client_scope(payload.client_id, current_client, staff)
+    if looks_like_bank_statement("", payload.filename or "") or "statement" in (payload.document_type or "").lower():
+        raise HTTPException(422, "Bank or cash statements must be uploaded as statements, not registered as receipts.")
     doc = MoneyDocument(
         client_id=scoped_client,
         drive_file_id=payload.drive_file_id,
@@ -976,6 +1504,19 @@ def get_admin_client_money_detail(
     if month and month != "all":
         alert_q = alert_q.filter(MoneyAlert.month == month)
     alerts = alert_q.order_by(MoneyAlert.resolved.asc(), MoneyAlert.created_at.desc()).all()
+    active_stmt_months_for_heal = {s.month for s in all_client_stmts if s.month}
+    if any(
+        not a.resolved
+        and a.type == "orphan_document"
+        and (a.month or "") not in active_stmt_months_for_heal
+        for a in alerts
+    ):
+        run_reconciliation_checks(db, client_id)
+        db.commit()
+        alert_q = db.query(MoneyAlert).filter(MoneyAlert.client_id == client_id)
+        if month and month != "all":
+            alert_q = alert_q.filter(MoneyAlert.month == month)
+        alerts = alert_q.order_by(MoneyAlert.resolved.asc(), MoneyAlert.created_at.desc()).all()
     sev_order = {"red": 0, "yellow": 1, "info": 2}
     alerts.sort(key=lambda a: (a.resolved, sev_order.get(a.severity, 3)))
 
@@ -993,16 +1534,75 @@ def get_admin_client_money_detail(
     reportable_transactions = [t for t in transactions if t.statement_id not in excluded_stmt_ids]
     total_in_cents = sum(int(t.amount_in_cents) for t in reportable_transactions)
     total_out_cents = sum(int(t.amount_out_cents) for t in reportable_transactions)
+    confirmed_match_cents_by_tx: dict[str, int] = {}
+    for m in all_matches:
+        if m.status == "confirmed":
+            confirmed_match_cents_by_tx[m.transaction_id] = confirmed_match_cents_by_tx.get(m.transaction_id, 0) + int(m.matched_amount_cents)
+    receipt_matched_cents = sum(
+        min(int(t.amount_out_cents), confirmed_match_cents_by_tx.get(t.id, 0))
+        for t in reportable_transactions
+        if t.amount_out_cents > 0
+    )
     documented_cents = sum(
         min(int(t.amount_out_cents), int(t.explained_amount_cents))
         for t in reportable_transactions
         if t.amount_out_cents > 0
     )
+    explained_only_cents = max(0, documented_cents - receipt_matched_cents)
     unexplained_cents = max(0, total_out_cents - documented_cents)
     reportable_stmt_ids = {s.id for s in statements if s.id not in excluded_stmt_ids}
-    progress_pct = round((documented_cents / total_out_cents) * 100, 1) if total_out_cents > 0 else (100.0 if reportable_stmt_ids else 0.0)
+    # Coverage counts receipt matches only (not admin-only explanations)
+    progress_pct = round((receipt_matched_cents / total_out_cents) * 100, 1) if total_out_cents > 0 else (100.0 if reportable_stmt_ids else 0.0)
     currency = statements[0].currency if statements else (accounts[0].currency if accounts else "EUR")
     health = compute_client_health(statements, transactions, alerts, saved_accounts_count=len(accounts))
+
+    all_stmt_by_id = {s.id: s for s in all_client_stmts}
+    tx_by_id = {t.id: t for t in transactions}
+    doc_to_stmt_type: dict[str, str] = {}
+    for m in all_matches:
+        if m.status == "confirmed":
+            tx_obj = tx_by_id.get(m.transaction_id)
+            if tx_obj and tx_obj.statement_id in all_stmt_by_id:
+                doc_to_stmt_type[m.document_id] = all_stmt_by_id[tx_obj.statement_id].type
+
+    other_account_ibans = {normalize_iban(a.iban) for a in accounts if a.iban}
+    active_stmt_ibans = {normalize_iban(s.iban) for s in statements if s.iban}
+
+    active_stmt_months = {s.month for s in statements if s.month and not (s.type == "bank" and s.iban_mismatch)}
+
+    def _compute_receipt_status(d: MoneyDocument) -> str:
+        dtype = (d.document_type or "").lower()
+        if dtype == "unreadable" or int(d.amount_cents or 0) == 0 or not (d.vendor or "").strip():
+            return "Needs review"
+        if d.id in linked_doc_ids:
+            return "Cash book" if doc_to_stmt_type.get(d.id) == "cash" else "Matched"
+        found_ibans = re.findall(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,26}\b", f"{d.vendor or ''} {d.filename or ''}".upper())
+        for fib in found_ibans:
+            nf = normalize_iban(fib)
+            if nf in other_account_ibans and nf not in active_stmt_ibans:
+                return "Other account"
+        if not active_stmt_months or (d.month and d.month not in active_stmt_months):
+            return "Waiting for statement"
+        return "Not found on this statement"
+
+    def _compute_tx_result_label(t: MoneyTransaction) -> str:
+        if t.amount_in_cents > 0 and t.amount_out_cents == 0:
+            return "Incoming payment"
+        linked = matches_by_tx.get(t.id) or []
+        if t.status == "matched":
+            if linked:
+                return f"Matched ({linked[0]['filename']})"
+            return f"Explained ({t.note})" if t.note else "Explained"
+        if t.status == "partial":
+            rem = max(0, int(t.amount_out_cents) - int(t.explained_amount_cents))
+            return f"Part paid ({from_cents(t.explained_amount_cents)} / {from_cents(t.amount_out_cents)}, remaining {from_cents(rem)})"
+        sugg = suggested_by_tx.get(t.id) or []
+        if sugg:
+            return f"Suggested ({sugg[0]['filename']} · score {sugg[0]['score']})"
+        return "Missing receipt"
+
+    notice_types = {"notice", "reminder", "court_document"}
+    notices_docs = [d for d in docs if (d.document_type or "").lower() in notice_types]
 
     # Monthly flow & top counterparties for Overview tab
     monthly_flow_map: dict[str, dict[str, int]] = {}
@@ -1027,16 +1627,82 @@ def get_admin_client_money_detail(
         for k, v in sorted(cp_totals.items(), key=lambda x: -x[1])[:8]
     ]
 
+    bank_stmts = [s for s in statements if s.type == "bank" and not s.iban_mismatch]
+    cash_stmts = [s for s in statements if s.type == "cash"]
+    bank_txs = [t for t in reportable_transactions if stmt_map.get(t.statement_id) and stmt_map[t.statement_id].type == "bank"]
+    cash_txs = [t for t in reportable_transactions if stmt_map.get(t.statement_id) and stmt_map[t.statement_id].type == "cash"]
+    tx_map = {t.id: t for t in transactions}
+    doc_matched_stmt: dict[str, MoneyStatement] = {}
+    for m in all_matches:
+        if m.status == "confirmed" and m.document_id not in doc_matched_stmt:
+            tx_obj = tx_map.get(m.transaction_id)
+            if tx_obj and tx_obj.statement_id in stmt_map:
+                doc_matched_stmt[m.document_id] = stmt_map[tx_obj.statement_id]
+
+    client_acct = db.query(ClientAccount).filter(ClientAccount.client_folder == client_id).first()
+    client_name = (
+        (client_acct.company_name or client_acct.client_name)
+        if client_acct and (client_acct.company_name or client_acct.client_name)
+        else client_id
+    )
+    processing_files_count = sum(
+        1
+        for rec in db.query(ClientAreaRecord)
+        .filter(ClientAreaRecord.client_folder == client_id, ClientAreaRecord.area == "fibu")
+        .all()
+        if str(rec.status or "").strip().lower() in {"checking", "processing", "queued", "reading", "matching"}
+    )
+    is_provisional = processing_files_count > 0
+    version_seed = "|".join([
+        f"s:{len(statements)}:{sum(s.opening_balance_cents for s in statements)}:{sum(s.closing_balance_cents for s in statements)}",
+        f"t:{len(transactions)}:{sum(t.amount_in_cents + t.amount_out_cents + t.explained_amount_cents for t in transactions)}:{''.join(t.status for t in transactions[:40])}",
+        f"d:{len(docs)}:{sum(d.amount_cents for d in docs)}",
+        f"a:{len(alerts)}:{sum(1 for a in alerts if not a.resolved)}",
+    ])
+    data_version = hashlib.sha256(version_seed.encode("utf-8")).hexdigest()[:10]
+
     return {
         "client_id": client_id,
+        "client_name": client_name,
         "currency": currency,
         "health": health,
+        "is_provisional": is_provisional,
+        "processing_files_count": processing_files_count,
+        "data_version": data_version,
+        "last_updated": datetime.utcnow().isoformat() + "Z",
         "summary": {
             "total_in": from_cents(total_in_cents),
             "total_out": from_cents(total_out_cents),
+            "receipt_matched": from_cents(receipt_matched_cents),
+            "explained_only": from_cents(explained_only_cents),
             "documented": from_cents(documented_cents),
             "unexplained": from_cents(unexplained_cents),
             "progress_pct": progress_pct,
+        },
+        "bank": {
+            "accounts_count": sum(1 for a in accounts if a.type == "bank"),
+            "statements_count": len(bank_stmts),
+            "opening_balance": from_cents(sum(int(s.opening_balance_cents) for s in bank_stmts)),
+            "closing_balance": from_cents(sum(int(s.closing_balance_cents) for s in bank_stmts)),
+            "total_in": from_cents(sum(int(t.amount_in_cents) for t in bank_txs)),
+            "total_out": from_cents(sum(int(t.amount_out_cents) for t in bank_txs)),
+            "has_mismatch": any(s.balance_status == "mismatch" for s in bank_stmts),
+        },
+        "cash": {
+            "accounts_count": sum(1 for a in accounts if a.type == "cash"),
+            "statements_count": len(cash_stmts),
+            "entries_count": len(cash_txs),
+            "closing_balance": from_cents(sum(int(s.closing_balance_cents) for s in cash_stmts)),
+            "total_in": from_cents(sum(int(t.amount_in_cents) for t in cash_txs)),
+            "total_out": from_cents(sum(int(t.amount_out_cents) for t in cash_txs)),
+        },
+        "receipts": {
+            "total_count": len(docs),
+            "linked_count": sum(1 for d in docs if d.id in linked_doc_ids),
+            "unlinked_count": sum(1 for d in docs if d.id not in linked_doc_ids),
+            "needs_review_count": sum(1 for d in docs if _compute_receipt_status(d) == "Needs review"),
+            "notices_count": len(notices_docs),
+            "total_amount": from_cents(sum(int(d.amount_cents) for d in docs)),
         },
         "excluded_iban_mismatch": {
             "statements_count": len(excluded_stmts),
@@ -1054,6 +1720,7 @@ def get_admin_client_money_detail(
                 "currency": a.currency,
                 "cash_method": a.cash_method,
                 "custodian": a.custodian,
+                "needs_admin_check": bool(getattr(a, "needs_admin_check", False)),
             }
             for a in accounts
         ],
@@ -1077,6 +1744,7 @@ def get_admin_client_money_detail(
                 "matched_amount": from_cents(t.explained_amount_cents),
                 "difference": from_cents(max(0, t.amount_out_cents - t.explained_amount_cents)) if t.amount_out_cents > 0 else "0.00",
                 "status": t.status,
+                "result_label": _compute_tx_result_label(t),
                 "is_cash_withdrawal": t.is_cash_withdrawal,
                 "duplicate_flag": t.duplicate_flag,
                 "note": t.note,
@@ -1113,8 +1781,25 @@ def get_admin_client_money_detail(
                 "month": d.month,
                 "file_url": d.file_url,
                 "is_linked": d.id in linked_doc_ids,
+                "receipt_status": _compute_receipt_status(d),
+                "matched_account_id": doc_matched_stmt[d.id].account_id if d.id in doc_matched_stmt else "",
+                "matched_bank_name": doc_matched_stmt[d.id].bank_name if d.id in doc_matched_stmt else "",
+                "matched_iban": doc_matched_stmt[d.id].iban if d.id in doc_matched_stmt else "",
             }
             for d in docs
+        ],
+        "notices": [
+            {
+                "id": d.id,
+                "filename": d.filename,
+                "document_type": d.document_type,
+                "vendor": d.vendor,
+                "due_date": d.date,
+                "amount": from_cents(d.amount_cents),
+                "currency": d.currency,
+                "file_url": d.file_url,
+            }
+            for d in notices_docs
         ],
         "audit_logs": [
             {
@@ -1178,6 +1863,8 @@ def mark_transaction_explained(
 
     stmt = db.get(MoneyStatement, tx.statement_id)
     run_reconciliation_checks(db, tx.client_id, month=stmt.month if stmt else None)
+    from app.ws_events import publish_event
+    publish_event("money_tracking_updated", client_folder=tx.client_id)
     return {"ok": True, "transaction_id": tx.id, "status": tx.status}
 
 
@@ -1258,6 +1945,8 @@ def edit_transaction_row(
     db.commit()
 
     run_reconciliation_checks(db, tx.client_id, month=stmt.month if stmt else None)
+    from app.ws_events import publish_event
+    publish_event("money_tracking_updated", client_folder=tx.client_id)
     return {"ok": True, "changed": True}
 
 
@@ -1339,6 +2028,8 @@ def manual_match_transaction(
 
     stmt = db.get(MoneyStatement, tx.statement_id)
     run_reconciliation_checks(db, tx.client_id, month=stmt.month if stmt else None)
+    from app.ws_events import publish_event
+    publish_event("money_tracking_updated", client_folder=tx.client_id)
     return {"ok": True}
 
 
@@ -1388,6 +2079,8 @@ def decide_suggested_match(
     ))
     db.commit()
     run_reconciliation_checks(db, m.client_id, month=statement.month if statement else None)
+    from app.ws_events import publish_event
+    publish_event("money_tracking_updated", client_folder=m.client_id)
     return {"ok": True, "status": m.status}
 
 
@@ -1405,14 +2098,34 @@ def request_missing_document(
     staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
+    from app.services.money_tracking_service import clean_counterparty_label, create_or_merge_action_request
+    from app.ws_events import publish_event
+
     alert = db.get(MoneyAlert, alert_id)
     if not alert:
         raise HTTPException(404, "Alert not found.")
 
     count = 0
+    requested_items: list[dict[str, Any]] = []
     if alert.type in STATEMENT_ALERT_TYPES:
-        # the button says "Request corrected statement", so do not ask for receipts
         msg = payload.note.strip() or f"Please upload a corrected statement. {alert.message}"
+        stmt = db.get(MoneyStatement, alert.statement_id) if alert.statement_id else None
+        acct_label = (
+            f"{stmt.bank_name or 'Bank'} ···· {(stmt.iban or '')[-4:]}"
+            if stmt and stmt.type == "bank" and stmt.iban
+            else (stmt.bank_name or stmt.cash_method or "Statement") if stmt else "Statement"
+        )
+        requested_items.append({
+            "statement_id": alert.statement_id or "",
+            "date": (stmt.period_to or stmt.month) if stmt else alert.month,
+            "clean_counterparty": acct_label,
+            "amount": stmt and from_cents(stmt.closing_balance_cents) or "0.00",
+            "currency": stmt.currency if stmt else "EUR",
+            "account_label": acct_label,
+            "month": (stmt.month if stmt else alert.month) or "",
+            "reason": alert.type,
+        })
+        count = 1
     else:
         q = db.query(MoneyTransaction).join(
             MoneyStatement,
@@ -1433,22 +2146,61 @@ def request_missing_document(
         elif alert.month:
             q = q.filter(MoneyStatement.month == alert.month)
         count = q.count()
-        rows = q.order_by(MoneyTransaction.date.desc()).limit(10).all()
+        rows = q.order_by(MoneyTransaction.date.desc()).limit(50).all()
+        stmt_map = {
+            s.id: s
+            for s in db.query(MoneyStatement).filter(MoneyStatement.client_id == alert.client_id).all()
+        }
+        for r in rows:
+            st = stmt_map.get(r.statement_id)
+            acct_label = (
+                f"{st.bank_name or 'Bank'} ···· {(st.iban or '')[-4:]}"
+                if st and st.type == "bank" and st.iban
+                else (st.bank_name or st.cash_method or "Account") if st else "Account"
+            )
+            requested_items.append({
+                "transaction_id": r.id,
+                "date": r.date,
+                "clean_counterparty": clean_counterparty_label(r.description, r.counterparty),
+                "amount": from_cents(r.amount_out_cents),
+                "currency": r.currency,
+                "account_label": acct_label,
+                "month": st.month if st else (r.date[:7] if len(r.date) >= 7 else ""),
+                "reason": "partial_receipt" if r.status == "partial" else "missing_receipt",
+            })
         msg = payload.note.strip() or (
             "Please upload receipts for: " + _outstanding_lines(rows, 10, count) if rows else alert.message
+        )
+
+    actor = _actor_name(staff, payload.actor_name)
+    if requested_items:
+        create_or_merge_action_request(
+            db,
+            client_id=alert.client_id,
+            items=requested_items,
+            admin_note=payload.note.strip(),
+            requested_by=actor,
+            summary_message=msg,
         )
 
     db.add(MoneyAuditLog(
         client_id=alert.client_id,
         actor_role="admin",
-        actor_name=_actor_name(staff, payload.actor_name),
+        actor_name=actor,
         action="request_missing_document",
         target_type="alert",
         target_id=alert.id,
         note=msg[:490],
     ))
     db.commit()
-    return {"ok": True, "message_sent": msg, "transactions_count": count}
+    publish_event("money_tracking_updated", client_folder=alert.client_id)
+    publish_event("client_area_updated", client_folder=alert.client_id)
+    return {
+        "ok": True,
+        "message_sent": msg,
+        "transactions_count": count,
+        "requested_items": requested_items,
+    }
 
 
 
@@ -1460,12 +2212,61 @@ class BulkRequestIn(BaseModel):
 
 
 
+class RequestStatementIn(BaseModel):
+    month: str
+    account_id: str | None = None
+    bank_name: str = ""
+    iban: str = ""
+    note: str = ""
+    actor_name: str = "Admin"
+
+
+@router.post("/admin/client/{client_id}/request-statement")
+def request_missing_statement_from_client(
+    client_id: str,
+    payload: RequestStatementIn,
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Send a structured missing-statement request to the client app."""
+    from app.services.money_tracking_service import create_or_merge_action_request
+    from app.ws_events import publish_event
+
+    cid = _safe_client_id(client_id)
+    last4 = (payload.iban or "").strip()[-4:]
+    acct_label = f"{payload.bank_name or 'Bank'} ···· {last4}" if last4 else (payload.bank_name or "Bank")
+    note = payload.note.strip() or f"Please upload the missing bank statement for {payload.month}."
+    req_item = {
+        "statement_id": f"missing_stmt:{cid}:{payload.month}:{payload.account_id or ''}",
+        "date": payload.month,
+        "clean_counterparty": f"Missing bank statement ({payload.month})",
+        "amount": "0.00",
+        "currency": "EUR",
+        "account_label": acct_label,
+        "month": payload.month,
+        "reason": "missing_statement",
+    }
+    res = create_or_merge_action_request(
+        db,
+        client_id=cid,
+        items=[req_item],
+        admin_note=note,
+        requested_by=payload.actor_name or "Admin",
+    )
+    publish_event("money_tracking_updated", client_folder=cid)
+    publish_event("client_area_updated", area="fibu", client_folder=cid)
+    return {"ok": True, **res}
+
+
 @router.post("/admin/transactions/bulk-request")
 def bulk_request_missing_documents(
     payload: BulkRequestIn,
     staff: dict[str, Any] = Depends(require_staff),
     db: Session = Depends(get_db),
 ):
+    from app.services.money_tracking_service import clean_counterparty_label, create_or_merge_action_request
+    from app.ws_events import publish_event
+
     ids = list(dict.fromkeys(payload.transaction_ids))[:500]  # de-duplicate, cap
     txs = db.query(MoneyTransaction).filter(
         MoneyTransaction.client_id == payload.client_id,
@@ -1491,73 +2292,652 @@ def bulk_request_missing_documents(
         raise HTTPException(409, "All selected transactions already have receipts or explanations.")
     outstanding.sort(key=lambda t: t.date, reverse=True)
 
+    requested_items = []
+    for tx in outstanding:
+        st = statements.get(tx.statement_id)
+        acct_label = (
+            f"{st.bank_name or 'Bank'} ···· {(st.iban or '')[-4:]}"
+            if st and st.type == "bank" and st.iban
+            else (st.bank_name or st.cash_method or "Account") if st else "Account"
+        )
+        requested_items.append({
+            "transaction_id": tx.id,
+            "date": tx.date,
+            "clean_counterparty": clean_counterparty_label(tx.description, tx.counterparty),
+            "amount": from_cents(tx.amount_out_cents),
+            "currency": tx.currency,
+            "account_label": acct_label,
+            "month": st.month if st else (tx.date[:7] if len(tx.date) >= 7 else ""),
+            "reason": "partial_receipt" if tx.status == "partial" else "missing_receipt",
+        })
+
     msg = payload.note.strip() or (
         "Missing documents requested for: " + _outstanding_lines(outstanding, 10, len(outstanding))
+    )
+    actor = _actor_name(staff, payload.actor_name)
+    create_or_merge_action_request(
+        db,
+        client_id=payload.client_id,
+        items=requested_items,
+        admin_note=payload.note.strip(),
+        requested_by=actor,
+        summary_message=msg,
     )
     db.add(MoneyAuditLog(
         client_id=payload.client_id,
         actor_role="admin",
-        actor_name=_actor_name(staff, payload.actor_name),
+        actor_name=actor,
         action="bulk_request_documents",
         target_type="transaction_batch",
         target_id=f"{len(outstanding)}_items",
         note=msg[:490],
     ))
     db.commit()
-    return {"ok": True, "message_sent": msg, "count": len(outstanding), "skipped": len(txs) - len(outstanding)}
+    publish_event("money_tracking_updated", client_folder=payload.client_id)
+    publish_event("client_area_updated", client_folder=payload.client_id)
+    return {
+        "ok": True,
+        "message_sent": msg,
+        "count": len(outstanding),
+        "skipped": len(txs) - len(outstanding),
+        "requested_items": requested_items,
+    }
 
+
+
+def _delete_drive_files_from_db(
+    db: Session,
+    cid: str,
+    drive_ids: set[str],
+    filenames: set[str],
+) -> None:
+    """Delete DriveFile (and linked ExtractedDocument/Booking) from DB without deleting from Google Drive."""
+    from app.models import Booking, DriveFile, ExtractedDocument
+
+    matched_dfs: dict[str, DriveFile] = {}
+    for did in drive_ids:
+        if not did:
+            continue
+        df = None
+        try:
+            df = db.query(DriveFile).filter(DriveFile.id == uuid.UUID(did), DriveFile.client_folder == cid).first()
+        except (ValueError, TypeError, AttributeError):
+            df = None
+        if not df:
+            df = db.query(DriveFile).filter(DriveFile.drive_file_id == did, DriveFile.client_folder == cid).first()
+        if df:
+            matched_dfs[str(df.id)] = df
+
+    clean_fnames = {f.strip().lower() for f in filenames if f and f.strip()}
+    if clean_fnames:
+        for df in db.query(DriveFile).filter(DriveFile.client_folder == cid).all():
+            if (df.filename or "").strip().lower() in clean_fnames:
+                matched_dfs[str(df.id)] = df
+
+    for df in matched_dfs.values():
+        ext_docs = db.query(ExtractedDocument).filter(ExtractedDocument.source_drive_file_id == df.id).all()
+        if ext_docs:
+            ext_ids = [ed.id for ed in ext_docs]
+            db.query(Booking).filter(Booking.document_id.in_(ext_ids)).delete(synchronize_session=False)
+            db.query(ExtractedDocument).filter(ExtractedDocument.id.in_(ext_ids)).delete(synchronize_session=False)
+        db.delete(df)
+
+
+@router.delete("/admin/accounts/{account_id}")
+def delete_money_account_cascade(
+    account_id: str,
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Delete a bank/cash account and cascade-remove statements, transactions, alerts, client records, DB files, and OCR (Google Drive preserved)."""
+    from app.models import ClientAreaRecord
+    from app.services.paddle_ocr_service import delete_matching_ocr_records
+    from app.ws_events import publish_event
+
+    acct = db.get(MoneyAccount, account_id)
+    if not acct:
+        raise HTTPException(404, "Account not found.")
+    cid = acct.client_id
+    acct_iban = (acct.iban or "").upper()
+
+    stmts = [
+        s
+        for s in db.query(MoneyStatement).filter(MoneyStatement.client_id == cid).all()
+        if s.account_id == acct.id or (acct_iban and normalize_iban(s.iban or "") == acct_iban)
+    ]
+    stmt_ids = [s.id for s in stmts]
+    drive_ids = {s.drive_file_id for s in stmts if s.drive_file_id}
+    filenames = {s.filename for s in stmts if s.filename}
+
+    if stmt_ids:
+        tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(stmt_ids)).all()]
+        if tx_ids:
+            db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(tx_ids)).delete(synchronize_session=False)
+        db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(stmt_ids)).delete(synchronize_session=False)
+        db.query(MoneyStatement).filter(MoneyStatement.id.in_(stmt_ids)).delete(synchronize_session=False)
+
+    all_fibu_recs = db.query(ClientAreaRecord).filter(ClientAreaRecord.client_folder == cid, ClientAreaRecord.area == "fibu").all()
+    deleted_bank_rec_ids: set[str] = {acct.id}
+    for rec in all_fibu_recs:
+        rdata = rec.data if isinstance(rec.data, dict) else {}
+        if rec.record_type == "bank_account" and (
+            str(rdata.get("money_account_id") or "") == acct.id
+            or (acct_iban and normalize_iban(str(rdata.get("iban") or "")) == acct_iban)
+            or str(rec.id) == acct.id
+        ):
+            deleted_bank_rec_ids.add(str(rec.id))
+            db.delete(rec)
+
+    for rec in all_fibu_recs:
+        rdata = rec.data if isinstance(rec.data, dict) else {}
+        if rec.record_type == "bookkeeping_submission" and (
+            str(rdata.get("file_id") or "") in drive_ids
+            or str(rdata.get("money_account_id") or "") == acct.id
+            or str(rdata.get("bank_account_id") or "") == acct.id
+            or str(rdata.get("account_id") or "") in deleted_bank_rec_ids
+            or (acct_iban and normalize_iban(str(rdata.get("account_iban") or "")) == acct_iban)
+        ):
+            if rdata.get("file_id"):
+                drive_ids.add(str(rdata.get("file_id")))
+            if rdata.get("file_name"):
+                filenames.add(str(rdata.get("file_name")))
+            db.delete(rec)
+
+    _delete_drive_files_from_db(db, cid, drive_ids, filenames)
+    if drive_ids:
+        linked_docs = (
+            db.query(MoneyDocument)
+            .filter(MoneyDocument.client_id == cid, MoneyDocument.drive_file_id.in_(list(drive_ids)))
+            .all()
+        )
+        if linked_docs:
+            ld_ids = [d.id for d in linked_docs]
+            db.query(MoneyMatch).filter(MoneyMatch.document_id.in_(ld_ids)).delete(synchronize_session=False)
+            db.query(MoneyDocument).filter(MoneyDocument.id.in_(ld_ids)).delete(synchronize_session=False)
+    for fname in filenames:
+        delete_matching_ocr_records(client_folder=cid, filename=fname)
+
+    db.delete(acct)
+    db.commit()
+    run_reconciliation_checks(db, cid)
+    publish_event("money_tracking_updated", client_folder=cid)
+    publish_event("client_area_updated", client_folder=cid)
+    publish_event("files_updated", client_folder=cid)
+    return {"ok": True, "deleted_account_id": account_id, "deleted_statements": len(stmt_ids)}
+
+
+@router.delete("/admin/statements/{statement_id}")
+def delete_money_statement_cascade(
+    statement_id: str,
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Delete a MoneyStatement from DB and cascade-remove transactions, matches, alerts, ClientAreaRecord, DriveFile, and OCR (Google Drive preserved)."""
+    from app.models import ClientAreaRecord
+    from app.services.paddle_ocr_service import delete_matching_ocr_records
+    from app.ws_events import publish_event
+
+    stmt = db.get(MoneyStatement, statement_id)
+    if not stmt:
+        raise HTTPException(404, "Statement not found.")
+    cid = stmt.client_id
+    did = stmt.drive_file_id
+    fname = stmt.filename
+
+    tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == stmt.id).all()]
+    if tx_ids:
+        db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+        db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
+        db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(tx_ids)).delete(synchronize_session=False)
+    db.query(MoneyAlert).filter(MoneyAlert.statement_id == stmt.id).delete(synchronize_session=False)
+    db.delete(stmt)
+
+    _delete_drive_files_from_db(db, cid, {did} if did else set(), {fname} if fname else set())
+    if fname:
+        delete_matching_ocr_records(client_folder=cid, filename=fname)
+    for rec in db.query(ClientAreaRecord).filter(ClientAreaRecord.client_folder == cid, ClientAreaRecord.area == "fibu").all():
+        rdata = rec.data if isinstance(rec.data, dict) else {}
+        if (did and str(rdata.get("file_id") or "") == did) or (fname and str(rdata.get("file_name") or "") == fname):
+            db.delete(rec)
+
+    db.commit()
+    run_reconciliation_checks(db, cid)
+    publish_event("money_tracking_updated", client_folder=cid)
+    publish_event("client_area_updated", client_folder=cid)
+    publish_event("files_updated", client_folder=cid)
+    return {"ok": True, "deleted_statement_id": statement_id}
+
+
+@router.delete("/admin/documents/{doc_id}")
+def delete_money_document_cascade(
+    doc_id: str,
+    entire_file: bool = Query(True),
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Delete a MoneyDocument (or entire multi-page uploaded file) from DB and cascade-remove links, ClientAreaRecord, DriveFile, and OCR (Google Drive preserved)."""
+    from app.models import ClientAreaRecord
+    from app.services.paddle_ocr_service import delete_matching_ocr_records
+    from app.ws_events import publish_event
+
+    doc = db.get(MoneyDocument, doc_id)
+    if not doc:
+        raise HTTPException(404, "Document not found.")
+    cid = doc.client_id
+    did = doc.drive_file_id
+    fname = doc.filename
+    base_fname = re.sub(r"\s*\(p\.\d+(?:-\d+)?\)$", "", fname or "")
+
+    docs_to_delete = [doc]
+    if entire_file:
+        sibling_q = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid)
+        if did:
+            siblings = sibling_q.filter(MoneyDocument.drive_file_id == did).all()
+        elif base_fname:
+            siblings = [
+                d for d in sibling_q.all()
+                if re.sub(r"\s*\(p\.\d+(?:-\d+)?\)$", "", d.filename or "") == base_fname
+            ]
+        else:
+            siblings = []
+        if siblings:
+            docs_to_delete = siblings
+
+    for d_item in docs_to_delete:
+        db.query(MoneyMatch).filter(MoneyMatch.document_id == d_item.id).delete(synchronize_session=False)
+        db.delete(d_item)
+
+    _delete_drive_files_from_db(db, cid, {did} if did else set(), {base_fname} if base_fname else set())
+    if base_fname:
+        delete_matching_ocr_records(client_folder=cid, filename=base_fname)
+    for rec in db.query(ClientAreaRecord).filter(ClientAreaRecord.client_folder == cid, ClientAreaRecord.area == "fibu").all():
+        rdata = rec.data if isinstance(rec.data, dict) else {}
+        rec_fname = re.sub(r"\s*\(p\.\d+(?:-\d+)?\)$", "", str(rdata.get("file_name") or ""))
+        if (did and str(rdata.get("file_id") or "") == did) or (base_fname and rec_fname == base_fname):
+            db.delete(rec)
+
+    db.commit()
+    run_reconciliation_checks(db, cid)
+    publish_event("money_tracking_updated", client_folder=cid)
+    publish_event("client_area_updated", client_folder=cid)
+    publish_event("files_updated", client_folder=cid)
+    return {"ok": True, "deleted_document_id": doc_id, "deleted_count": len(docs_to_delete)}
+
+
+class GenerateCsvIn(BaseModel):
+    month: str
+    scope: str = "bank"  # bank | cash
+    account_id: str | None = None
+    actor_name: str = "Admin"
+
+
+@router.post("/admin/client/{client_id}/generate-csv")
+def generate_agenda_csv(
+    client_id: str,
+    payload: GenerateCsvIn,
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Generate an Agenda/DATEV CSV for a month once all items are matched/explained (0 open)."""
+    from app.models import DriveFile
+    from app.ws_events import publish_event
+
+    cid = _safe_client_id(client_id)
+    scope = payload.scope.strip().lower()
+    if scope not in ("bank", "cash"):
+        raise HTTPException(400, "scope must be 'bank' or 'cash'.")
+
+    stmt_q = db.query(MoneyStatement).filter(
+        MoneyStatement.client_id == cid,
+        MoneyStatement.type == scope,
+        MoneyStatement.month == payload.month,
+    )
+    if payload.account_id:
+        stmt_q = stmt_q.filter(MoneyStatement.account_id == payload.account_id)
+    stmts = stmt_q.all()
+    if not stmts:
+        raise HTTPException(404, f"No {scope} statements found for {payload.month}.")
+
+    stmt_ids = [s.id for s in stmts]
+    txs = (
+        db.query(MoneyTransaction)
+        .filter(MoneyTransaction.statement_id.in_(stmt_ids))
+        .order_by(MoneyTransaction.date.asc())
+        .all()
+    )
+    open_txs = [t for t in txs if t.amount_out_cents > 0 and t.status in ("unmatched", "partial")]
+    if open_txs:
+        raise HTTPException(409, f"Cannot generate CSV while {len(open_txs)} open item(s) remain.")
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow(["Datum", "Buchungstext", "Soll/Haben", "Betrag", "Konto", "Gegenkonto", "Status"])
+    contra = "1200" if scope == "bank" else "1000"
+    for t in txs:
+        is_out = int(t.amount_out_cents) > 0
+        amt_c = int(t.amount_out_cents) if is_out else int(t.amount_in_cents)
+        writer.writerow([
+            t.date,
+            _sanitize_export_text(t.description),
+            "S" if is_out else "H",
+            from_cents(amt_c).replace(".", ","),
+            "4900" if is_out else "8400",
+            contra,
+            t.status,
+        ])
+    csv_text = buf.getvalue()
+    csv_filename = f"Agenda_{scope}_{_safe_filename(payload.month)}.csv"
+
+    db.add(MoneyAuditLog(
+        client_id=cid,
+        actor_role="admin",
+        actor_name=_actor_name(staff, payload.actor_name),
+        action="generate_agenda_csv",
+        target_type="month",
+        target_id=f"{scope}:{payload.month}",
+        note=f"Generated {csv_filename} ({len(txs)} rows)",
+    ))
+    year_num = int(payload.month[:4]) if re.match(r"^\d{4}-\d{2}$", payload.month) else datetime.utcnow().year
+    month_num = int(payload.month[5:7]) if re.match(r"^\d{4}-\d{2}$", payload.month) else None
+    db.add(DriveFile(
+        client_folder=cid,
+        category="Accounting",
+        year=year_num,
+        month=month_num,
+        is_csv=True,
+        filename=csv_filename,
+        mime_type="text/csv",
+        size_bytes=len(csv_text.encode("utf-8")),
+        drive_file_id=f"local_csv_{cid}_{scope}_{payload.month}",
+        drive_folder_id=f"local_{cid}_csv",
+    ))
+    db.commit()
+    publish_event("money_tracking_updated", client_folder=cid)
+    publish_event("files_updated", client_folder=cid, extra={"action": "csv"})
+    return {"ok": True, "filename": csv_filename, "rows": len(txs), "csv": csv_text}
+
+
+@router.post("/admin/client/{client_id}/cleanup")
+def cleanup_client_money_data(
+    client_id: str,
+    reset_all: bool = Query(False),
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Clean orphaned/carryover Money Tracking rows or reset all client Money Tracking data."""
+    cid = _safe_client_id(client_id)
+    if reset_all:
+        matches_deleted = db.query(MoneyMatch).filter(MoneyMatch.client_id == cid).delete(synchronize_session=False)
+        alerts_deleted = db.query(MoneyAlert).filter(MoneyAlert.client_id == cid).delete(synchronize_session=False)
+        txs_deleted = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).delete(synchronize_session=False)
+        docs_deleted = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).delete(synchronize_session=False)
+        stmts_deleted = db.query(MoneyStatement).filter(MoneyStatement.client_id == cid).delete(synchronize_session=False)
+        logs_deleted = db.query(MoneyAuditLog).filter(MoneyAuditLog.client_id == cid).delete(synchronize_session=False)
+        db.commit()
+        from app.ws_events import publish_event
+        publish_event("money_tracking_updated", client_folder=cid)
+        return {
+            "ok": True,
+            "reset_all": True,
+            "deleted": {
+                "statements": stmts_deleted,
+                "transactions": txs_deleted,
+                "documents": docs_deleted,
+                "matches": matches_deleted,
+                "alerts": alerts_deleted,
+                "audit_logs": logs_deleted,
+            },
+        }
+
+    active_bank_ibans = {
+        normalize_iban(a.iban)
+        for a in db.query(MoneyAccount)
+        .filter(MoneyAccount.client_id == cid, MoneyAccount.type == "bank", MoneyAccount.active.is_(True))
+        .all()
+        if a.iban
+    }
+    if active_bank_ibans:
+        orphan_iban_stmts = [
+            s
+            for s in db.query(MoneyStatement).filter(MoneyStatement.client_id == cid, MoneyStatement.type == "bank").all()
+            if s.iban and normalize_iban(s.iban) not in active_bank_ibans
+        ]
+        if orphan_iban_stmts:
+            o_stmt_ids = [s.id for s in orphan_iban_stmts]
+            o_tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(o_stmt_ids)).all()]
+            if o_tx_ids:
+                db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(o_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(o_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(o_tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(o_stmt_ids)).delete(synchronize_session=False)
+            db.query(MoneyStatement).filter(MoneyStatement.id.in_(o_stmt_ids)).delete(synchronize_session=False)
+
+    # Deduplicate duplicate statements for the same (type, normalized_iban, month, opening, closing)
+    all_stmts_clean = (
+        db.query(MoneyStatement)
+        .filter(MoneyStatement.client_id == cid)
+        .order_by(MoneyStatement.created_at.desc())
+        .all()
+    )
+    seen_stmt_sigs: set[tuple[str, str, str, int, int]] = set()
+    dup_stmt_ids: list[str] = []
+    for st in all_stmts_clean:
+        sig = (
+            st.type or "",
+            normalize_iban(st.iban or ""),
+            st.month or "",
+            int(st.opening_balance_cents or 0),
+            int(st.closing_balance_cents or 0),
+        )
+        if sig in seen_stmt_sigs:
+            dup_stmt_ids.append(st.id)
+        else:
+            seen_stmt_sigs.add(sig)
+    if dup_stmt_ids:
+        d_tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(dup_stmt_ids)).all()]
+        if d_tx_ids:
+            db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(d_tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(d_tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(d_tx_ids)).delete(synchronize_session=False)
+        db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(dup_stmt_ids)).delete(synchronize_session=False)
+        db.query(MoneyStatement).filter(MoneyStatement.id.in_(dup_stmt_ids)).delete(synchronize_session=False)
+
+    valid_stmt_ids = [
+        row[0]
+        for row in db.query(MoneyStatement.id).filter(MoneyStatement.client_id == cid).all()
+    ]
+    orphan_q = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid)
+    if valid_stmt_ids:
+        orphan_q = orphan_q.filter(~MoneyTransaction.statement_id.in_(valid_stmt_ids))
+    orphan_txs = orphan_q.all()
+    orphans_deleted = 0
+    if orphan_txs:
+        orphan_ids = [t.id for t in orphan_txs]
+        db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(orphan_ids)).delete(synchronize_session=False)
+        db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(orphan_ids)).delete(synchronize_session=False)
+        orphans_deleted = db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(orphan_ids)).delete(synchronize_session=False)
+
+    unresolved_cleared = db.query(MoneyAlert).filter(
+        MoneyAlert.client_id == cid,
+        MoneyAlert.resolved.is_(False),
+    ).delete(synchronize_session=False)
+    db.commit()
+
+    # Re-process existing MoneyDocument rows that have OCR records using the latest extractor
+    reprocessed_docs = 0
+    existing_docs = (
+        db.query(MoneyDocument)
+        .filter(MoneyDocument.client_id == cid, MoneyDocument.drive_file_id != "")
+        .all()
+    )
+    if existing_docs:
+        from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
+        from app.services.paddle_ocr_service import (
+            _extract_pdf_pages_and_text,
+            get_all_ocr_records,
+            get_or_create_record_file,
+            save_ocr_record,
+        )
+
+        ocr_recs = get_all_ocr_records(client_folder=cid)
+        seen_drive_ids: set[str] = set()
+        for zd in existing_docs:
+            if zd.drive_file_id in seen_drive_ids:
+                continue
+            seen_drive_ids.add(zd.drive_file_id)
+            base_fname = re.sub(r"\s*\(p\.\d+\)$", "", zd.filename or "")
+            rec = next((r for r in ocr_recs if r.get("filename") == base_fname), None)
+            if not rec:
+                continue
+            if not str(rec.get("raw_text") or "").strip() and base_fname.lower().endswith(".pdf"):
+                try:
+                    fbytes, _ = get_or_create_record_file(rec)
+                    if fbytes:
+                        ftext, flines = _extract_pdf_pages_and_text(fbytes)
+                        if ftext:
+                            rec["raw_text"] = ftext[:30000]
+                            rec["lines"] = flines[:500]
+                            rec["lines_count"] = len(flines)
+                            save_ocr_record(rec)
+                except Exception:
+                    pass
+            if str(rec.get("raw_text") or "").strip() or rec.get("pages") or rec.get("lines"):
+                res_ing = ingest_bookkeeping_upload_to_money_tracking(
+                    db,
+                    client_id=cid,
+                    file_bytes=b"",
+                    filename=base_fname,
+                    ocr_record=rec,
+                    document_type=zd.document_type or "Receipt",
+                    month=zd.month or "",
+                    file_url=zd.file_url or "",
+                    drive_file_id=zd.drive_file_id,
+                )
+                reprocessed_docs += len(res_ing.get("document_ids") or [])
+
+    run_reconciliation_checks(db, cid)
+    from app.ws_events import publish_event
+    publish_event("money_tracking_updated", client_folder=cid)
+    return {
+        "ok": True,
+        "reset_all": False,
+        "orphans_deleted": orphans_deleted,
+        "unresolved_alerts_cleared": unresolved_cleared,
+        "reprocessed_documents": reprocessed_docs,
+    }
 
 
 @router.get("/admin/client/{client_id}/export.xlsx", dependencies=[Depends(require_staff)])
 def export_client_money_xlsx(
     client_id: str,
     month: str | None = Query(None),
+    iban: str | None = Query(None),
+    stmt_type: str | None = Query(None, alias="type"),
     db: Session = Depends(get_db),
 ):
     import openpyxl
 
     detail = get_admin_client_money_detail(  # noqa: F821  (existing function in the router)
-        client_id=client_id, month=month, iban=None, stmt_type=None, status=None, db=db
+        client_id=client_id, month=month, iban=iban, stmt_type=stmt_type, status=None, db=db
     )
     wb = openpyxl.Workbook()
 
     ws = wb.active
     ws.title = "Summary"
     s = detail["summary"]
+    export_dt = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
     _add_sheet_rows(
         ws,
         ["Item", "Value"],
         [
-            ["Client", client_id], ["Currency", detail["currency"]],
-            ["Total In", _num(s["total_in"])], ["Total Out", _num(s["total_out"])],
-            ["Documented", _num(s["documented"])], ["Unexplained", _num(s["unexplained"])],
-            ["Progress %", s["progress_pct"]],
+            ["Client", client_id],
+            ["Period", month or "All Months"],
+            ["Exported At", export_dt],
+            ["Health", detail["health"]],
+            ["Currency", detail["currency"]],
+            ["Statements", len(detail["statements"])],
+            ["Transactions", len(detail["transactions"])],
+            ["Receipts & Invoices", len(detail.get("documents") or [])],
+            ["Notices & Reminders", len(detail.get("notices") or [])],
+            ["Total In", _num(s["total_in"])],
+            ["Total Out", _num(s["total_out"])],
+            ["Matched to Receipt", _num(s.get("receipt_matched", s["documented"]))],
+            ["Explained Only", _num(s.get("explained_only", "0.00"))],
+            ["Total Covered", _num(s["documented"])],
+            ["Missing Proof", _num(s["unexplained"])],
+            ["Receipt Coverage %", s["progress_pct"]],
         ],
+        status_cols=frozenset({1}),
     )
 
     _add_sheet_rows(
         wb.create_sheet("Statements"),
-        ["Type", "Bank / Cash Method", "IBAN / Custodian", "Month", "Currency", "Opening", "Closing",
-         "Total In", "Total Out", "Balance Status", "Diff", "Source", "Status"],
+        ["Type", "Bank / Cash Method", "IBAN", "Account Holder", "Month", "Period From", "Period To",
+         "Currency", "Opening", "Closing", "Total In", "Total Out", "Balance Status", "Diff", "Source", "Status"],
         [
-            [st["type"], st["bank_name"] or st["cash_method"], st["iban"] or st["custodian"], st["month"],
-             st["currency"], st["opening_balance"], st["closing_balance"], st["total_in"], st["total_out"],
-             st["balance_status"], st["balance_diff"], st["source"], st["status"]]
+            [st["type"], st["bank_name"] or st["cash_method"], st["iban"], st["custodian"], st["month"],
+             st.get("period_from", ""), st.get("period_to", ""), st["currency"],
+             _num(st["opening_balance"]), _num(st["closing_balance"]), _num(st["total_in"]), _num(st["total_out"]),
+             st["balance_status"], _num(st["balance_diff"]), st["source"], st["status"]]
             for st in detail["statements"]
         ],
-        money_cols=frozenset({5, 6, 7, 8, 10}),
+        money_cols=frozenset({8, 9, 10, 11, 13}),
+        sum_cols=frozenset({8, 9, 10, 11, 13}),
+        status_cols=frozenset({12, 15}),
     )
 
     _add_sheet_rows(
         wb.create_sheet("Transactions"),
-        ["Date", "Description", "Amount In", "Amount Out", "Matched", "Difference", "Status", "Note",
-         "Counterparty", "Currency"],
+        ["Date", "Counterparty", "Description", "Amount In", "Amount Out", "Matched", "Difference",
+         "Status", "Result", "Explanation / Note", "Currency"],
         [
-            [t["date"], t["description"], t["amount_in"], t["amount_out"], t["matched_amount"],
-             t["difference"], t["status"], t["note"], t["counterparty"], t["currency"]]
+            [t["date"], t["counterparty"], t["description"], _num(t["amount_in"]), _num(t["amount_out"]),
+             _num(t["matched_amount"]), _num(t["difference"]), t["status"], t.get("result_label", t["status"]),
+             t["note"], t["currency"]]
             for t in detail["transactions"]
         ],
-        money_cols=frozenset({2, 3, 4, 5}),
+        money_cols=frozenset({3, 4, 5, 6}),
+        sum_cols=frozenset({3, 4, 5, 6}),
+        status_cols=frozenset({7}),
+    )
+
+    _add_sheet_rows(
+        wb.create_sheet("Receipts"),
+        ["File & Page", "Type", "Vendor / Seller", "Date", "Amount", "Currency", "Status"],
+        [
+            [d["filename"], d["document_type"], d["vendor"], d["date"], _num(d["amount"]),
+             d["currency"], d.get("receipt_status") or ("Matched" if d.get("is_linked") else "Not found on this statement")]
+            for d in (detail.get("documents") or [])
+        ],
+        money_cols=frozenset({4}),
+        sum_cols=frozenset({4}),
+        status_cols=frozenset({6}),
+    )
+
+    open_tx = [t for t in detail["transactions"] if t["status"] in ("unmatched", "partial")]
+    _add_sheet_rows(
+        wb.create_sheet("Missing List"),
+        ["Date", "Counterparty", "Description", "Amount Out", "Unexplained Diff", "Result", "Currency"],
+        [
+            [t["date"], t["counterparty"], t["description"], _num(t["amount_out"]),
+             _num(t["difference"]), t.get("result_label", t["status"]), t["currency"]]
+            for t in open_tx
+        ],
+        money_cols=frozenset({3, 4}),
+        sum_cols=frozenset({3, 4}),
+    )
+
+    _add_sheet_rows(
+        wb.create_sheet("Notices"),
+        ["Filename", "Type", "Issuer", "Due Date", "Amount", "Currency"],
+        [
+            [n["filename"], n["document_type"], n["vendor"], n["due_date"], _num(n["amount"]), n["currency"]]
+            for n in (detail.get("notices") or [])
+        ],
+        money_cols=frozenset({4}),
+        sum_cols=frozenset({4}),
     )
 
     out = io.BytesIO()
@@ -1576,35 +2956,60 @@ def export_client_money_xlsx(
 def export_client_money_pdf(
     client_id: str,
     month: str | None = Query(None),
+    iban: str | None = Query(None),
+    stmt_type: str | None = Query(None, alias="type"),
+    tz: str = Query("Europe/Berlin"),
     db: Session = Depends(get_db),
 ):
-    """Reconciliation report: every open alert and every unmatched/partial row, paginated."""
+    """Structured accountant-grade reconciliation report PDF matching current screen filters and calculation."""
     detail = get_admin_client_money_detail(  # noqa: F821  (existing function in the router)
-        client_id=client_id, month=month, iban=None, stmt_type=None, status=None, db=db
+        client_id=client_id, month=month, iban=iban, stmt_type=stmt_type, status=None, db=db
     )
-    s = detail["summary"]
-    open_tx = [t for t in detail["transactions"] if t["status"] in ("unmatched", "partial")]
-    max_tx = 400
-    lines = [
-        f"FinTax Reconciliation Report - {client_id} ({month or 'All Months'})",
-        f"Health: {detail['health']} | Currency: {detail['currency']}",
-        f"Total In: {s['total_in']} | Total Out: {s['total_out']}",
-        f"Documented: {s['documented']} ({s['progress_pct']}%) | Unexplained: {s['unexplained']}",
-        f"Statements: {len(detail['statements'])} | Transactions: {len(detail['transactions'])} | Alerts: {len(detail['alerts'])}",
-        "",
-        "--- ALERTS ---",
-        *[f"[{a['severity'].upper()}] {a['message']}" for a in detail["alerts"] if not a["resolved"]],
-        "",
-        f"--- UNMATCHED / PARTIAL TRANSACTIONS ({len(open_tx)}) ---",
-        *[f"{t['date']} | {t['description']} | Out: {t['amount_out']} | Diff: {t['difference']}" for t in open_tx[:max_tx]],
-    ]
-    if len(open_tx) > max_tx:
-        lines.append(f"... and {len(open_tx) - max_tx} more rows. See the Excel export for the full list.")
-
+    pdf_bytes = _build_structured_reconciliation_pdf(
+        client_id, month, detail, iban=iban, stmt_type=stmt_type, tz_name=tz
+    )
     filename = f"{_safe_filename(client_id)}_Reconciliation_{_safe_filename(month or 'all')}.pdf"
     return StreamingResponse(
-        io.BytesIO(_build_pdf(lines)),
+        io.BytesIO(pdf_bytes),
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Money-Data-Version": str(detail.get("data_version") or ""),
+            "X-Money-Provisional": "1" if detail.get("is_provisional") else "0",
+            "Access-Control-Expose-Headers": "X-Money-Data-Version, X-Money-Provisional",
+        },
     )
+
+
+@router.post("/admin/accounts/{account_id}/approve", dependencies=[Depends(require_staff)])
+def approve_new_money_account(
+    account_id: str,
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Approve an auto-created 'New, please check' bank account."""
+    acct = db.get(MoneyAccount, account_id)
+    if not acct:
+        raise HTTPException(status_code=404, detail="Account not found")
+    acct.needs_admin_check = False
+    open_alerts = (
+        db.query(MoneyAlert)
+        .filter(
+            MoneyAlert.client_id == acct.client_id,
+            MoneyAlert.type == "new_account_check",
+            MoneyAlert.resolved.is_(False),
+        )
+        .all()
+    )
+    for al in open_alerts:
+        if not acct.iban or acct.iban[-4:] in (al.message or ""):
+            al.resolved = True
+            al.resolved_by = staff.get("username") or "admin"
+    db.commit()
+    try:
+        from app.ws_events import publish_event
+        publish_event("money_tracking_updated", client_folder=acct.client_id)
+    except Exception:
+        pass
+    return {"ok": True, "account_id": acct.id, "client_id": acct.client_id}
 

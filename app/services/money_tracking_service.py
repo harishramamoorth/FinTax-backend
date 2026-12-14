@@ -10,6 +10,7 @@ import hashlib
 import io
 import logging
 import re
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -167,6 +168,10 @@ def _normalize_date(raw: str, fallback_month: str = "") -> str:
     m2 = re.match(r"^(\d{2})[./-](\d{2})[./-](\d{2})$", s)
     if m2:
         return f"20{m2.group(3)}-{m2.group(2)}-{m2.group(1)}"
+    m_short = re.match(r"^(\d{2})[./-](\d{2})\.?$", s)
+    if m_short:
+        yr = fallback_month[:4] if re.match(r"^\d{4}-\d{2}$", fallback_month) else str(datetime.utcnow().year)
+        return f"{yr}-{m_short.group(2)}-{m_short.group(1)}"
     if re.match(r"^\d{6}$", s):  # YYMMDD (MT940)
         return f"20{s[0:2]}-{s[2:4]}-{s[4:6]}"
     if re.match(r"^\d{4}-\d{2}$", fallback_month):
@@ -363,6 +368,157 @@ def _extract_transactions_from_camt053(file_bytes: bytes, fallback_month: str = 
         return [], ""
 
 
+_STATEMENT_MARKERS_RE = re.compile(
+    r"(?:kontoauszug|alter\s+kontostand|neuer\s+kontostand|kontokorrent|gesamtumsatz|anfangssaldo|endsaldo|anfangsbestand|endbestand|auszug\s+nr\.)",
+    re.I,
+)
+_CARRYOVER_LINE_RE = re.compile(
+    r"(?:alter\s+kontostand|neuer\s+kontostand|übertrag\s+(?:auf|von)\s+blatt|uebertrag\s+(?:auf|von)\s+blatt|gesamtumsatz|summe\s+abschlussposten)",
+    re.I,
+)
+
+
+_INVOICE_RECEIPT_MARKERS_RE = re.compile(
+    r"(?:rechnung\s*nr|gutschrift\s*nr|mahnung|zahlungserinnerung|gesamtbetrag|nettobetrag|mwst|ust-idnr|zwischensumme|kassenbon|beleg-nr)",
+    re.I,
+)
+
+
+def looks_like_bank_statement(text: str, filename: str = "", document_group: str = "") -> bool:
+    """Detect whether OCR/extracted text represents a bank/cash statement (strictly by content, never by 'bank' in filename)."""
+    grp = (document_group or "").strip().lower()
+    if grp in {"bank_statement", "cash_statement"}:
+        return True
+    if grp in {"receipt", "cash_receipt", "z_report", "cash_book_page"}:
+        # Even if client misclassified, only override if genuine statement headers appear AND no invoice markers appear
+        if not text or _INVOICE_RECEIPT_MARKERS_RE.search(text):
+            return False
+    if text:
+        if _INVOICE_RECEIPT_MARKERS_RE.search(text) and grp != "bank_statement":
+            return False
+        if _STATEMENT_MARKERS_RE.search(text) or "<BkToCstmrStmt" in text or (":60F:" in text and ":61:" in text):
+            return True
+        return False
+    fn = (filename or "").lower()
+    if grp != "receipt" and any(k in fn for k in ("kontoauszug", "bank_statement", "kassenbuch", "cash_statement")):
+        return True
+    return False
+
+
+def extract_statement_metadata(
+    text: str,
+    fallback_month: str = "",
+    txs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Extract bank_name, iban, bic, account_no, month, period_from, period_to, opening_balance_cents, closing_balance_cents."""
+    flat_text = re.sub(r"[\s|]+", " ", text or "").strip()
+    iban = extract_iban_from_text(flat_text)
+    bic = ""
+    bic_m = re.search(r"\b(?:BIC|SWIFT(?:-Adresse)?)\s*[:\s]*([A-Z]{4}[A-Z]{2}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b", flat_text, re.I)
+    if bic_m:
+        bic = bic_m.group(1).upper()
+
+    bank_name = ""
+    for pat in (
+        r"\b(Sparkasse[^\n,;]*|Volksbank[^\n,;]*|Raiffeisenbank[^\n,;]*|Commerzbank(?:\s+AG)?|Deutsche\s+Bank(?:\s+AG)?|Postbank|N26|ING-DiBa|HypoVereinsbank)\b",
+    ):
+        bm = re.search(pat, text or "", re.I)
+        if bm:
+            bank_name = re.sub(r"\s+", " ", bm.group(1)).strip()[:100]
+            break
+
+    acc_no = ""
+    am = re.search(r"\b(?:Konto(?:nummer|-?Nr\.?)|Account)\s*[:\s]*(\d{6,14})\b", flat_text, re.I)
+    if am:
+        acc_no = am.group(1)
+
+    month = ""
+    period_from = ""
+    period_to = ""
+    pm = re.search(r"(\d{2}\.\d{2}\.\d{4})\s*(?:-|bis|to)\s*(\d{2}\.\d{2}\.\d{4})", flat_text, re.I)
+    if pm:
+        period_from = _normalize_date(pm.group(1))
+        period_to = _normalize_date(pm.group(2))
+
+    # Extract statement month from "Kontoauszug Nr. 6/2026" or "Kontoauszug 06/2026"
+    ka_m = re.search(r"Kontoauszug\s+(?:Nr\.?\s*)?(\d{1,2})\s*/\s*(\d{4})", flat_text, re.I)
+    if ka_m:
+        mm_num = int(ka_m.group(1))
+        if 1 <= mm_num <= 12:
+            month = f"{ka_m.group(2)}-{mm_num:02d}"
+
+    def _parse_sh_cents(amt_str: str, flag: str) -> int:
+        val = abs(to_cents(amt_str))
+        if (flag or "").upper() == "S":
+            return -val
+        return val
+
+    opening_cents = 0
+    closing_cents = 0
+    closing_date = ""
+
+    open_m = re.search(
+        r"(?:alter\s+kontostand(?:\s+vom\s+\d{2}\.\d{2}\.\d{4})?|anfangssaldo|anfangsbestand|kontostand\s+am\s+\d{2}\.\d{2}\.\d{4}[^\d+-]*?)\s+([+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})\s*([SH\u041d+-]?)",
+        flat_text,
+        re.I,
+    )
+    if open_m:
+        opening_cents = _parse_sh_cents(open_m.group(1), open_m.group(2))
+        if open_m.group(1).strip().startswith("-"):
+            opening_cents = -abs(opening_cents)
+
+    close_m = re.search(
+        r"(?:neuer\s+kontostand(?:\s+vom\s+(\d{2}\.\d{2}\.\d{4}))?|endsaldo|endbestand|kontostand/rechnungsabschluss[^\d+-]*?)\s+([+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})\s*([SH\u041d+-]?)",
+        flat_text,
+        re.I,
+    )
+    if close_m:
+        if close_m.group(1):
+            closing_date = _normalize_date(close_m.group(1))
+        closing_cents = _parse_sh_cents(close_m.group(2), close_m.group(3))
+        if close_m.group(2).strip().startswith("-"):
+            closing_cents = -abs(closing_cents)
+    else:
+        # Gesamtumsatz summary fallback if neuer Kontostand is truncated
+        gu_m = re.search(
+            r"Gesamtumsatz\s*[:.]?\s*(\d{1,3}(?:\.\d{3})*,\d{2})\s*S\s+(\d{1,3}(?:\.\d{3})*,\d{2})\s*[H\u041d]",
+            flat_text,
+            re.I,
+        )
+        if gu_m and open_m:
+            soll_c = abs(to_cents(gu_m.group(1)))
+            haben_c = abs(to_cents(gu_m.group(2)))
+            closing_cents = opening_cents + haben_c - soll_c
+
+    if not month and closing_date and len(closing_date) >= 7:
+        month = closing_date[:7]
+    if not month and txs:
+        ym_counts: dict[str, int] = {}
+        for t in txs:
+            dt_s = str(t.get("date") or "")
+            if len(dt_s) >= 7 and re.match(r"^\d{4}-\d{2}", dt_s):
+                ym = dt_s[:7]
+                ym_counts[ym] = ym_counts.get(ym, 0) + 1
+        if ym_counts:
+            month = max(ym_counts.items(), key=lambda kv: kv[1])[0]
+    if not month and period_to and len(period_to) >= 7:
+        month = period_to[:7]
+    if not month and re.match(r"^\d{4}-\d{2}$", fallback_month or ""):
+        month = fallback_month
+
+    return {
+        "bank_name": bank_name,
+        "iban": iban,
+        "bic": bic,
+        "account_no": acc_no,
+        "month": month or datetime.utcnow().strftime("%Y-%m"),
+        "period_from": period_from,
+        "period_to": period_to,
+        "opening_balance_cents": opening_cents,
+        "closing_balance_cents": closing_cents,
+    }
+
+
 def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tuple[list[dict[str, Any]], str]:
     file_iban = extract_iban_from_text(text)
     if not text.strip():
@@ -370,10 +526,21 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
 
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     txs: list[dict[str, Any]] = []
-    date_header_re = re.compile(r"^(\d{2}[./-]\d{2}[./-]\d{2,4}|\d{4}-\d{2}-\d{2})\s+(.+)$")
-    standalone_amt_re = re.compile(r"^([+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})$")
-    trailing_amt_re = re.compile(r"^(.+?)\s+([+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})$")
+    # Support two-date Volksbank/Sparkasse rows (e.g. "03.08. 03.08. ..." or "03.08.2026 03.08.2026 ...") as well as single-date rows
+    two_date_re = re.compile(r"^(\d{2}\.\d{2}\.(?:\d{2,4})?)\s+(\d{2}\.\d{2}\.(?:\d{2,4})?)\s+(.+)$")
+    date_header_re = re.compile(r"^(\d{2}[./-]\d{2}[./-](?:\d{2,4})?|\d{4}-\d{2}-\d{2})\s+(.+)$")
+    standalone_amt_re = re.compile(r"^([+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})\s*([SHН])?$", re.I)
+    trailing_amt_re = re.compile(r"^(.+?)\s+([+-]?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})\s*([SHН])?$", re.I)
     end_re = re.compile(r"^(?:Kontostand\s+am|Rechnungsabschluss:|Hinweise\s+zum\s+Kontoauszug)", re.I)
+
+    def _signed_from_match(amt_s: str, flag_s: str | None) -> int:
+        val = to_cents(amt_s)
+        flag = (flag_s or "").upper()
+        if flag == "S":
+            return -abs(val)
+        if flag in ("H", "Н"):
+            return abs(val)
+        return val
 
     current: dict[str, Any] | None = None
 
@@ -384,6 +551,9 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
             return
         signed = current["amount_cents"]
         desc = " ".join(current["desc_parts"]).strip() or current["head_desc"]
+        if _CARRYOVER_LINE_RE.search(desc):
+            current = None
+            return
         txs.append({
             "date": current["date"],
             "description": desc[:480],
@@ -394,8 +564,9 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
         })
         current = None
 
-    for line in lines:
-        if any(p.search(line) for p in _NOISE_LINE_PATTERNS):
+    for raw_line in lines:
+        line = re.sub(r"[\s|]+", " ", raw_line).strip()
+        if not line or _CARRYOVER_LINE_RE.search(line) or any(p.search(line) for p in _NOISE_LINE_PATTERNS):
             flush()
             continue
         if end_re.match(line):
@@ -404,16 +575,34 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
                 break
             continue
 
+        tdm = two_date_re.match(line)
+        if tdm:
+            flush()
+            dt = _normalize_date(tdm.group(2), fallback_month)
+            rest = tdm.group(3).strip()
+            amt_cents: int | None = None
+            tm = trailing_amt_re.match(rest)
+            if tm and not re.search(r"\d{2}\.\d{2}\.\d{4}", tm.group(2)):
+                rest = tm.group(1).strip()
+                amt_cents = _signed_from_match(tm.group(2), tm.group(3))
+            current = {
+                "date": dt,
+                "head_desc": rest,
+                "desc_parts": [rest] if rest else [],
+                "amount_cents": amt_cents,
+            }
+            continue
+
         hm = date_header_re.match(line)
         if hm:
             flush()
             dt = _normalize_date(hm.group(1), fallback_month)
             rest = hm.group(2).strip()
-            amt_cents: int | None = None
+            amt_cents = None
             tm = trailing_amt_re.match(rest)
             if tm and not re.search(r"\d{2}\.\d{2}\.\d{4}", tm.group(2)):
                 rest = tm.group(1).strip()
-                amt_cents = to_cents(tm.group(2))
+                amt_cents = _signed_from_match(tm.group(2), tm.group(3))
             current = {
                 "date": dt,
                 "head_desc": rest,
@@ -427,14 +616,14 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
 
         sa = standalone_amt_re.match(line)
         if sa and current["amount_cents"] is None:
-            current["amount_cents"] = to_cents(sa.group(1))
+            current["amount_cents"] = _signed_from_match(sa.group(1), sa.group(2))
             flush()
             continue
 
         tm = trailing_amt_re.match(line)
         if tm and current["amount_cents"] is None:
             current["desc_parts"].append(tm.group(1).strip())
-            current["amount_cents"] = to_cents(tm.group(2))
+            current["amount_cents"] = _signed_from_match(tm.group(2), tm.group(3))
             flush()
             continue
 
@@ -506,6 +695,85 @@ def _parse_date_obj(date_str: str) -> datetime | None:
         return None
 
 
+_SEPA_PREFIX_RE = re.compile(
+    r"^(?:EURO-UEBERWEISUNG|UEBERWEISUNG|AUSLANDSGESCHAEFT|LASTSCHRIFT|SEPA-LASTSCHRIFT|BASISLASTSCHRIFT|GUTSCHRIFT|KARTENZAHLUNG)(?:\s+PN\s*:\s*\d+)?\s*",
+    re.I,
+)
+
+
+def clean_counterparty_label(description: str, counterparty: str = "") -> str:
+    raw = (counterparty or "").strip() or (description or "").strip()
+    stripped = _SEPA_PREFIX_RE.sub("", raw).strip()
+    if not stripped and description:
+        stripped = _SEPA_PREFIX_RE.sub("", description.strip()).strip()
+    return (re.split(r"\s{2,}|\s·\s|\s\|\s", stripped)[0] or stripped or "Transaction")[:120]
+
+
+def create_or_merge_action_request(
+    db: Session,
+    *,
+    client_id: str,
+    items: list[dict[str, Any]],
+    admin_note: str,
+    requested_by: str,
+    summary_message: str,
+) -> Any:
+    """Create or merge an actionable ClientAreaRecord (area='fibu', record_type='action_request')."""
+    from datetime import timezone
+    from app.models import ClientAreaRecord
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    open_recs = (
+        db.query(ClientAreaRecord)
+        .filter(
+            ClientAreaRecord.client_folder == client_id,
+            ClientAreaRecord.area == "fibu",
+            ClientAreaRecord.record_type == "action_request",
+            ClientAreaRecord.status == "needs_information",
+        )
+        .order_by(ClientAreaRecord.updated_at.desc())
+        .all()
+    )
+    target_rec = open_recs[0] if open_recs else None
+    existing_items: list[dict[str, Any]] = []
+    if target_rec and isinstance(target_rec.data, dict):
+        raw_items = target_rec.data.get("items")
+        if isinstance(raw_items, list):
+            existing_items = [dict(it) for it in raw_items if isinstance(it, dict)]
+
+    by_key: dict[str, dict[str, Any]] = {}
+    for it in existing_items:
+        key = f"tx:{it.get('transaction_id')}" if it.get("transaction_id") else f"st:{it.get('statement_id')}"
+        by_key[key] = it
+    for it in items:
+        key = f"tx:{it.get('transaction_id')}" if it.get("transaction_id") else f"st:{it.get('statement_id')}"
+        merged_it = {**by_key.get(key, {}), **it, "resolved": False}
+        by_key[key] = merged_it
+
+    merged_items = list(by_key.values())
+    payload = {
+        "items": merged_items,
+        "admin_note": admin_note.strip(),
+        "requested_by": requested_by.strip() or "Admin",
+        "created_at": (target_rec.data.get("created_at") if target_rec and isinstance(target_rec.data, dict) else None) or now_iso,
+        "updated_at": now_iso,
+        "message": summary_message[:490],
+    }
+    if target_rec is None:
+        target_rec = ClientAreaRecord(
+            client_folder=client_id,
+            area="fibu",
+            record_type="action_request",
+            status="needs_information",
+            data=payload,
+        )
+        db.add(target_rec)
+    else:
+        target_rec.data = payload
+    db.flush()
+    return target_rec
+
+
 def _vendor_match_score(a: str, b: str) -> float:
     toks_a = {t for t in re.findall(r"[a-z0-9]{3,}", (a or "").lower()) if t not in {"gmbh", "llc", "ltd", "inc", "e.k", "pos", "card"}}
     toks_b = {t for t in re.findall(r"[a-z0-9]{3,}", (b or "").lower()) if t not in {"gmbh", "llc", "ltd", "inc", "e.k", "pos", "card"}}
@@ -514,14 +782,50 @@ def _vendor_match_score(a: str, b: str) -> float:
     return len(toks_a & toks_b) / max(len(toks_a), len(toks_b))
 
 
+_REF_TOKEN_RE = re.compile(
+    r"(?<![A-Z0-9])(?:[A-Z]{2,6}(?:[-/][A-Z0-9]{2,10}){1,3}|\d{5,12})(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _extract_ref_tokens(text: str) -> set[str]:
+    return {m.upper() for m in _REF_TOKEN_RE.findall(text or "")}
+
+
 def _compute_match_score(tx: MoneyTransaction, doc: MoneyDocument, doc_avail: int, remaining_tx: int) -> int:
-    """Score 0-100 for auto-match (>=90) vs suggested (60-89) vs unmatched (<60)."""
+    """Score 0-100 for auto-match (>=90) vs suggested (60-89) vs unmatched (<60).
+    Never suggests a match on date alone or with an unrelated different amount.
+    """
+    if (doc.document_type or "").lower() == "unreadable" or int(doc.amount_cents) == 0:
+        return 0
+
+    tx_refs = _extract_ref_tokens(tx.description)
+    doc_refs = _extract_ref_tokens(f"{doc.filename} {doc.vendor}")
+    has_ref = bool(tx_refs & doc_refs)
+
+    tx_iban = extract_iban_from_text(tx.description or "")
+    doc_iban = extract_iban_from_text(f"{doc.filename} {doc.vendor}")
+    has_iban = bool(tx_iban and doc_iban and tx_iban == doc_iban)
+
+    v_sim = max(
+        _vendor_match_score(tx.description, doc.vendor),
+        _vendor_match_score(tx.counterparty, doc.vendor),
+        _vendor_match_score(tx.description, doc.filename),
+    )
+
+    is_exact_or_close = doc_avail == remaining_tx or (
+        remaining_tx > 0 and abs(doc_avail - remaining_tx) / remaining_tx <= 0.02
+    )
+    is_part_payment = doc_avail < remaining_tx and (v_sim >= 0.4 or has_ref or has_iban)
+    if not is_exact_or_close and not is_part_payment:
+        return 0
+
     score = 0
     if doc_avail == remaining_tx:
         score += 50
-    elif remaining_tx > 0 and abs(doc_avail - remaining_tx) / remaining_tx <= 0.02:
+    elif is_exact_or_close:
         score += 35
-    elif doc_avail < remaining_tx:
+    else:
         score += 40
 
     tx_dt = _parse_date_obj(tx.date)
@@ -534,16 +838,18 @@ def _compute_match_score(tx: MoneyTransaction, doc: MoneyDocument, doc_avail: in
             score += 20
         elif diff <= 3:
             score += 15
-        else:
+        elif diff <= 14:
+            score += 5
+        elif not (has_ref or has_iban):
             return 0
     else:
         score += 15
 
-    v_sim = max(
-        _vendor_match_score(tx.description, doc.vendor),
-        _vendor_match_score(tx.counterparty, doc.vendor),
-        _vendor_match_score(tx.description, doc.filename),
-    )
+    if has_ref:
+        score += 40
+    if has_iban:
+        score += 35
+
     if v_sim >= 0.5:
         score += 25
     elif v_sim >= 0.2:
@@ -616,6 +922,42 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
         else:
             tx_q = tx_q.filter(MoneyTransaction.id == "__none__")
     transactions = tx_q.order_by(MoneyTransaction.date.asc()).all()
+
+    # Prune non-transaction carryover/summary or zero-amount rows and recalculate statement totals
+    pruned_txs = [
+        tx for tx in transactions
+        if _CARRYOVER_LINE_RE.search(tx.description or "")
+        or (int(tx.amount_in_cents or 0) == 0 and int(tx.amount_out_cents or 0) == 0)
+    ]
+    if pruned_txs:
+        pruned_ids = [tx.id for tx in pruned_txs]
+        affected_stmt_ids = {tx.statement_id for tx in pruned_txs}
+        db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(pruned_ids)).delete(synchronize_session=False)
+        db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(pruned_ids)).delete(synchronize_session=False)
+        db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(pruned_ids)).delete(synchronize_session=False)
+        db.flush()
+        pruned_set = set(pruned_ids)
+        transactions = [tx for tx in transactions if tx.id not in pruned_set]
+        for stmt in statements:
+            if stmt.id not in affected_stmt_ids:
+                continue
+            rem_txs = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == stmt.id).all()
+            stmt.total_in_cents = sum(int(t.amount_in_cents) for t in rem_txs)
+            stmt.total_out_cents = sum(int(t.amount_out_cents) for t in rem_txs)
+            if rem_txs:
+                expected_closing = int(stmt.opening_balance_cents) + stmt.total_in_cents - stmt.total_out_cents
+                stmt.balance_diff_cents = int(stmt.closing_balance_cents) - expected_closing
+                stmt.balance_status = "verified" if stmt.balance_diff_cents == 0 else "mismatch"
+            else:
+                stmt.balance_diff_cents = 0
+                stmt.balance_status = "pending" if stmt.opening_balance_cents != stmt.closing_balance_cents else "verified"
+            stmt.status = (
+                "Needs attention"
+                if (stmt.balance_status == "mismatch" or stmt.iban_mismatch or bool((stmt.client_note or "").strip()))
+                else ("Verified" if stmt.balance_status == "verified" else "Received")
+            )
+        db.flush()
+
     excluded_statement_ids = {
         stmt.id for stmt in statements if stmt.type == "bank" and stmt.iban_mismatch
     }
@@ -683,8 +1025,37 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
     for tx in reportable_transactions:
         tx_amount = int(tx.amount_out_cents)
         if tx_amount <= 0:
+            # Link negative credit notes (Gutschriften) to incoming refund transactions when matching
+            in_amt = int(tx.amount_in_cents)
+            if in_amt > 0:
+                for doc in documents:
+                    is_credit_note = int(doc.amount_cents) < 0 or any(
+                        kw in f"{doc.document_type} {doc.filename}".lower()
+                        for kw in ("gutschrift", "credit note", "credit_note", "refund")
+                    )
+                    if not is_credit_note or (tx.id, doc.id) in rejected_pairs:
+                        continue
+                    doc_abs = abs(int(doc.amount_cents))
+                    doc_avail = max(0, doc_abs - doc_used.get(doc.id, 0))
+                    if doc_avail <= 0:
+                        continue
+                    sc = _compute_match_score(tx, doc, doc_avail, in_amt)
+                    if sc >= 90:
+                        alloc = min(in_amt, doc_avail)
+                        db.add(MoneyMatch(
+                            transaction_id=tx.id,
+                            document_id=doc.id,
+                            client_id=client_id,
+                            matched_amount_cents=alloc,
+                            match_type="auto",
+                            status="confirmed",
+                            score=sc,
+                            matched_by="auto",
+                        ))
+                        doc_used[doc.id] = doc_used.get(doc.id, 0) + alloc
+                        break
             tx.status = "matched"
-            tx.explained_amount_cents = int(tx.amount_in_cents)
+            tx.explained_amount_cents = in_amt
             continue
 
         if tx.note and tx.status == "matched" and tx.explained_amount_cents >= tx_amount:
@@ -711,7 +1082,15 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
             alloc = min(remaining_tx, doc_avail)
             if alloc <= 0:
                 continue
-            if sc >= 90:
+            tx_refs = _extract_ref_tokens(tx.description)
+            doc_refs = _extract_ref_tokens(f"{doc.filename} {doc.vendor}")
+            has_ref = bool(tx_refs & doc_refs)
+            tx_dt = _parse_date_obj(tx.date)
+            doc_dt = _parse_date_obj(doc.date)
+            within_14d = bool(tx_dt and doc_dt and abs((tx_dt - doc_dt).days) <= 14) or (tx_dt is None or doc_dt is None)
+            amt_close = abs(doc_avail - remaining_tx) <= 5
+            auto_confirm = sc >= 90 or (sc >= 75 and ((amt_close and within_14d) or has_ref))
+            if auto_confirm:
                 db.add(MoneyMatch(
                     transaction_id=tx.id,
                     document_id=doc.id,
@@ -759,12 +1138,75 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
 
     db.flush()
 
+    # Auto-resolve open action_request records when transactions become matched or statement issues clear
+    try:
+        from app.models import ClientAreaRecord
+
+        open_action_recs = (
+            db.query(ClientAreaRecord)
+            .filter(
+                ClientAreaRecord.client_folder == client_id,
+                ClientAreaRecord.area == "fibu",
+                ClientAreaRecord.record_type == "action_request",
+                ClientAreaRecord.status == "needs_information",
+            )
+            .all()
+        )
+        if open_action_recs:
+            tx_by_id = {
+                t.id: t
+                for t in db.query(MoneyTransaction).filter(MoneyTransaction.client_id == client_id).all()
+            }
+            stmt_by_id = {
+                s.id: s
+                for s in db.query(MoneyStatement).filter(MoneyStatement.client_id == client_id).all()
+            }
+            changed_action_req = False
+            for rec in open_action_recs:
+                rdata = dict(rec.data) if isinstance(rec.data, dict) else {}
+                req_items = rdata.get("items")
+                if not isinstance(req_items, list) or not req_items:
+                    continue
+                updated_items = []
+                rec_modified = False
+                for it in req_items:
+                    if not isinstance(it, dict):
+                        continue
+                    item_copy = dict(it)
+                    if not item_copy.get("resolved"):
+                        tx_id = str(item_copy.get("transaction_id") or "")
+                        st_id = str(item_copy.get("statement_id") or "")
+                        if tx_id:
+                            tx_row = tx_by_id.get(tx_id)
+                            if tx_row is None or tx_row.status == "matched":
+                                item_copy["resolved"] = True
+                                rec_modified = True
+                        elif st_id:
+                            st_row = stmt_by_id.get(st_id)
+                            if st_row is None or (st_row.balance_status == "verified" and not st_row.iban_mismatch):
+                                item_copy["resolved"] = True
+                                rec_modified = True
+                    updated_items.append(item_copy)
+                if rec_modified:
+                    rdata["items"] = updated_items
+                    rec.data = rdata
+                    if all(bool(it.get("resolved")) for it in updated_items):
+                        rec.status = "done"
+                    changed_action_req = True
+            if changed_action_req:
+                db.flush()
+                try:
+                    from app.ws_events import publish_event
+                    publish_event("client_area_updated", client_folder=client_id)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
     alert_q = db.query(MoneyAlert).filter(
         MoneyAlert.client_id == client_id,
         MoneyAlert.resolved.is_(False),
     )
-    if month:
-        alert_q = alert_q.filter(MoneyAlert.month == month)
     alert_q.delete(synchronize_session=False)
     db.flush()
 
@@ -806,8 +1248,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
     for acct_key, slist in by_account.items():
         for i in range(len(slist) - 1):
             prev_s, next_s = slist[i], slist[i + 1]
-            # App cash-entry rollups have no reported opening balance.
+            # App cash-entry rollups have no reported opening balance; never compare same month against itself.
             if prev_s.cash_method == "Client app cash book" or next_s.cash_method == "Client app cash book":
+                continue
+            if not prev_s.month or not next_s.month or prev_s.month == next_s.month:
                 continue
             diff_cents = int(next_s.opening_balance_cents) - int(prev_s.closing_balance_cents)
             if diff_cents != 0 and (not month or next_s.month == month or prev_s.month == month):
@@ -898,6 +1342,8 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
         s.currency for s in statements
         if s.currency and s.id not in excluded_statement_ids
     }
+    stmt_months = {s.month for s in statements if s.month and s.id not in excluded_statement_ids}
+    waiting_by_month: dict[str, int] = {}
     for doc in documents:
         if stmt_currencies and doc.currency and doc.currency not in stmt_currencies:
             db.add(MoneyAlert(
@@ -908,6 +1354,10 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
                 message=f"Foreign-currency document: {doc.filename} is in {doc.currency}, statement is in {', '.join(sorted(stmt_currencies))}",
             ))
         if doc.amount_cents > 0 and doc_used.get(doc.id, 0) == 0:
+            if not stmt_months or (doc.month and doc.month not in stmt_months):
+                m_key = doc.month or month or "Unspecified"
+                waiting_by_month[m_key] = waiting_by_month.get(m_key, 0) + 1
+                continue
             near_miss = next(
                 (
                     tx for tx in reportable_transactions
@@ -927,6 +1377,15 @@ def run_reconciliation_checks(db: Session, client_id: str, month: str | None = N
                 severity="yellow",
                 message=msg,
             ))
+
+    for m_key, cnt in sorted(waiting_by_month.items()):
+        db.add(MoneyAlert(
+            client_id=client_id,
+            month=m_key if m_key != "Unspecified" else "",
+            type="missing_statement",
+            severity="yellow",
+            message=f"Statement missing for {m_key}: {cnt} uploaded receipt(s) waiting to be matched.",
+        ))
 
     # Missing statements for saved accounts
     if month:
@@ -981,6 +1440,7 @@ def create_statement_from_upload(
     client_note: str = "",
     manual_transactions: list[dict[str, Any]] | None = None,
     replace_existing: bool = False,
+    allow_unverified_iban: bool = False,
 ) -> dict[str, Any]:
     """
     Validate bank/cash fields, check duplicates, save MoneyAccount + MoneyStatement +
@@ -993,10 +1453,19 @@ def create_statement_from_upload(
     norm_iban = normalize_iban(iban)
     if stype == "bank":
         if not bank_name.strip():
-            raise ValueError("Bank name is required.")
-        ok_iban, iban_err = validate_iban_mod97(norm_iban, expected_country=country or None)
-        if not ok_iban:
-            raise ValueError(iban_err)
+            if allow_unverified_iban:
+                bank_name = "Bank Statement"
+            else:
+                raise ValueError("Bank name is required.")
+        if allow_unverified_iban:
+            if norm_iban:
+                ok_iban, _ = validate_iban_mod97(norm_iban, expected_country=country or None)
+                if not ok_iban:
+                    norm_iban = ""
+        else:
+            ok_iban, iban_err = validate_iban_mod97(norm_iban, expected_country=country or None)
+            if not ok_iban:
+                raise ValueError(iban_err)
     else:
         if not cash_method.strip():
             raise ValueError("Cash method / source is required.")
@@ -1008,6 +1477,11 @@ def create_statement_from_upload(
     if dup is not None:
         if not replace_existing:
             raise ValueError(f"DUPLICATE_STATEMENT:{dup.id}:This statement for {norm_iban or custodian} / {month} is already uploaded.")
+        dup_tx_ids = [t.id for t in db.query(MoneyTransaction.id).filter(MoneyTransaction.statement_id == dup.id).all()]
+        if dup_tx_ids:
+            db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(dup_tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(dup_tx_ids)).delete(synchronize_session=False)
+        db.query(MoneyAlert).filter(MoneyAlert.statement_id == dup.id).delete(synchronize_session=False)
         db.delete(dup)
         db.flush()
 
@@ -1111,7 +1585,56 @@ def create_statement_from_upload(
     db.add(stmt)
     db.flush()
 
+    other_client_ibans = {
+        (a.iban or "").upper()
+        for a in db.query(MoneyAccount)
+        .filter(MoneyAccount.client_id == client_id, MoneyAccount.active.is_(True), MoneyAccount.iban != "")
+        .all()
+        if (a.iban or "").upper() and (a.iban or "").upper() != norm_iban
+    }
+
     for t in extracted_txs:
+        desc_raw = t.get("description") or ""
+        desc_low = desc_raw.lower()
+        is_inflow = t["amount_in_cents"] > 0 and t["amount_out_cents"] == 0
+        is_bank_fee = t["amount_out_cents"] > 0 and any(
+            kw in desc_low
+            for kw in ("abschluss lt. anlage", "grundpreis", "kontoführung", "kontofuehrung", "entgelte", "sollzinsen")
+        )
+        is_statutory = t["amount_out_cents"] > 0 and any(
+            kw in desc_low
+            for kw in ("finanzamt", "bundeskasse", "kfz-steuer", "krankenkasse")
+        )
+        tx_desc_iban = extract_iban_from_text(desc_raw)
+        is_internal_transfer = t["amount_out_cents"] > 0 and (
+            any(kw in desc_low for kw in ("geldtransit", "umbuchung", "eigenübertrag", "eigenuebertrag"))
+            or (bool(tx_desc_iban) and tx_desc_iban in other_client_ibans)
+        )
+        is_cash_xfer = t["amount_out_cents"] > 0 and bool(t.get("is_cash_withdrawal") or _is_cash_withdrawal_desc(desc_raw))
+        if is_inflow:
+            tx_status = "matched"
+            explained_c = t["amount_in_cents"]
+            auto_note = ""
+        elif is_cash_xfer:
+            tx_status = "matched"
+            explained_c = t["amount_out_cents"]
+            auto_note = "Cash withdrawal: transfer from bank to cash book"
+        elif is_bank_fee:
+            tx_status = "matched"
+            explained_c = t["amount_out_cents"]
+            auto_note = "Auto-explained: Bank fee (Kontoauszug)"
+        elif is_statutory:
+            tx_status = "matched"
+            explained_c = t["amount_out_cents"]
+            auto_note = "Auto-explained: Tax / statutory payment"
+        elif is_internal_transfer:
+            tx_status = "matched"
+            explained_c = t["amount_out_cents"]
+            auto_note = "Auto-explained: Internal account transfer"
+        else:
+            tx_status = "unmatched"
+            explained_c = 0
+            auto_note = ""
         db.add(MoneyTransaction(
             statement_id=stmt.id,
             client_id=client_id,
@@ -1121,8 +1644,9 @@ def create_statement_from_upload(
             amount_in_cents=t["amount_in_cents"],
             amount_out_cents=t["amount_out_cents"],
             currency=(currency or "EUR").upper(),
-            status="matched" if t["amount_in_cents"] > 0 and t["amount_out_cents"] == 0 else "unmatched",
-            explained_amount_cents=t["amount_in_cents"] if t["amount_in_cents"] > 0 and t["amount_out_cents"] == 0 else 0,
+            status=tx_status,
+            explained_amount_cents=explained_c,
+            note=auto_note,
             is_cash_withdrawal=bool(t.get("is_cash_withdrawal")),
         ))
 
@@ -1195,3 +1719,318 @@ def serialize_statement(stmt: MoneyStatement, tx_count: int | None = None) -> di
         "transactions_count": tx_count,
         "created_at": stmt.created_at.isoformat() if stmt.created_at else "",
     }
+
+
+def ingest_bookkeeping_upload_to_money_tracking(
+    db: Session,
+    *,
+    client_id: str,
+    file_bytes: bytes,
+    filename: str,
+    ocr_record: dict[str, Any] | None = None,
+    document_type: str = "",
+    month: str = "",
+    file_url: str = "",
+    drive_file_id: str = "",
+    uploaded_by: str = "",
+    expected_iban: str = "",
+    expected_account_id: str = "",
+    document_group: str = "",
+) -> dict[str, Any]:
+    """
+    Automatic 1-click ingestion from POST /api/files/upload:
+    - Bank/Cash statements route strictly to MoneyStatement + MoneyTransaction (never MoneyDocument).
+    - Receipts / invoices split per page via extract_receipt_items_from_ocr_record() and route to MoneyDocument.
+    """
+    raw_text = str((ocr_record or {}).get("raw_text") or "")
+    doc_type_low = (document_type or "").lower()
+    grp_low = (document_group or "").strip().lower()
+    is_cash_stmt = (
+        grp_low == "cash_statement"
+        or any(k in doc_type_low for k in ("cash_statement", "cash statement", "kassenbuch"))
+        or any(k in (filename or "").lower() for k in ("kassenbuch", "cash_statement"))
+    )
+    is_bank_stmt = (
+        is_cash_stmt
+        or grp_low == "bank_statement"
+        or ("bank" in doc_type_low and "statement" in doc_type_low)
+        or looks_like_bank_statement(raw_text, filename, document_group=grp_low)
+    )
+
+    if is_bank_stmt:
+        pre_txs, pre_iban, _ = extract_transactions_from_file(file_bytes, filename, fallback_month=month)
+        if not pre_txs and raw_text.strip():
+            pre_txs, ocr_iban = _extract_transactions_from_text(raw_text, fallback_month=month)
+            if not pre_iban:
+                pre_iban = ocr_iban
+        meta = extract_statement_metadata(raw_text, fallback_month=month, txs=pre_txs)
+        stype = "cash" if is_cash_stmt else "bank"
+        use_month = meta.get("month") or month or datetime.utcnow().strftime("%Y-%m")
+
+        # Extract statement IBAN strictly from header block (never counterparty IBANs in transaction lines)
+        header_block = "\n".join((raw_text or "").splitlines()[:35])
+        header_iban = extract_iban_from_text(header_block)
+        detected_iban = normalize_iban(header_iban or meta.get("iban") or pre_iban or "")
+        norm_expected = normalize_iban(expected_iban)
+        new_account_created = False
+        resolved_account_id = expected_account_id or ""
+        use_iban = ""
+
+        if stype == "cash":
+            # Rule 8: Cash has no IBAN and stays in the Cash Book
+            use_iban = ""
+        else:
+            # Rule 1 & 5: Normalized IBAN is the key; if unreadable or fails validation, never guess
+            candidate_iban = detected_iban or norm_expected
+            is_valid_iban, _ = validate_iban_mod97(candidate_iban) if candidate_iban else (False, "")
+            if not candidate_iban or not is_valid_iban:
+                return {
+                    "kind": "iban_unreadable",
+                    "status": "iban_unreadable",
+                    "detected_iban": detected_iban,
+                    "message": (
+                        "Could not read a valid IBAN from this bank statement. "
+                        "Please select the bank account or upload a clearer statement."
+                    ),
+                }
+
+            # Rule 6: IBAN already saved under another client -> flag for admin without exposing other client's details
+            other_client_acc = (
+                db.query(MoneyAccount)
+                .filter(
+                    MoneyAccount.client_id != client_id,
+                    MoneyAccount.type == "bank",
+                    MoneyAccount.iban == candidate_iban,
+                    MoneyAccount.active.is_(True),
+                )
+                .first()
+            )
+            if other_client_acc is not None:
+                db.add(MoneyAlert(
+                    client_id=client_id,
+                    month=use_month,
+                    type="cross_client_iban",
+                    severity="red",
+                    message="Uploaded bank statement IBAN is already registered under another client. Admin review required.",
+                ))
+                db.flush()
+                return {
+                    "kind": "cross_client_iban",
+                    "status": "cross_client_iban",
+                    "detected_iban": candidate_iban,
+                    "message": "This IBAN is already registered to another client. Please contact FinTax support.",
+                }
+
+            use_iban = candidate_iban
+            # Rule 3 & 4: Route to existing IBAN account or auto-create a separate account marked "New, please check"
+            same_client_accs = (
+                db.query(MoneyAccount)
+                .filter(
+                    MoneyAccount.client_id == client_id,
+                    MoneyAccount.type == "bank",
+                    MoneyAccount.active.is_(True),
+                )
+                .all()
+            )
+            matched_acc = next((a for a in same_client_accs if normalize_iban(a.iban) == use_iban), None)
+            if matched_acc is not None:
+                resolved_account_id = matched_acc.id
+                # Rule 3: Same IBAN again -> skip duplicate statement
+                file_hash_val = compute_file_hash(file_bytes)
+                dup_stmt = find_duplicate_statement(db, client_id, file_hash_val)
+                if dup_stmt is not None and normalize_iban(dup_stmt.iban) == use_iban and (not drive_file_id or dup_stmt.drive_file_id != drive_file_id):
+                    return {
+                        "kind": "duplicate_skipped",
+                        "status": "duplicate_skipped",
+                        "statement_id": dup_stmt.id,
+                        "account_id": matched_acc.id,
+                        "iban": use_iban,
+                        "message": "Duplicate bank statement skipped (already uploaded for this IBAN).",
+                    }
+            else:
+                new_acc = MoneyAccount(
+                    client_id=client_id,
+                    type="bank",
+                    country=use_iban[:2] if len(use_iban) >= 2 else "DE",
+                    bank_name=meta.get("bank_name") or "Bank Account",
+                    bic=meta.get("bic") or "",
+                    iban=use_iban,
+                    account_no=meta.get("account_no") or "",
+                    currency="EUR",
+                    active=True,
+                    needs_admin_check=True,
+                )
+                db.add(new_acc)
+                db.flush()
+                resolved_account_id = new_acc.id
+                new_account_created = True
+                db.add(MoneyAlert(
+                    client_id=client_id,
+                    month=use_month,
+                    type="new_account_check",
+                    severity="yellow",
+                    message=f"New bank account ({new_acc.bank_name} ···· {use_iban[-4:]}) — New, please check.",
+                ))
+
+        # Mutual exclusivity: remove any prior MoneyDocument or MoneyStatement rows for (client_id, drive_file_id)
+        if drive_file_id:
+            stale_docs = (
+                db.query(MoneyDocument)
+                .filter(MoneyDocument.client_id == client_id, MoneyDocument.drive_file_id == drive_file_id)
+                .all()
+            )
+            if stale_docs:
+                stale_ids = [d.id for d in stale_docs]
+                db.query(MoneyMatch).filter(MoneyMatch.document_id.in_(stale_ids)).delete(synchronize_session=False)
+                db.query(MoneyDocument).filter(MoneyDocument.id.in_(stale_ids)).delete(synchronize_session=False)
+                db.flush()
+            prior_stmts = (
+                db.query(MoneyStatement)
+                .filter(MoneyStatement.client_id == client_id, MoneyStatement.drive_file_id == drive_file_id)
+                .all()
+            )
+            if prior_stmts:
+                p_stmt_ids = [s.id for s in prior_stmts]
+                p_tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(p_stmt_ids)).all()]
+                if p_tx_ids:
+                    db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(p_tx_ids)).delete(synchronize_session=False)
+                    db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(p_tx_ids)).delete(synchronize_session=False)
+                    db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(p_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(p_stmt_ids)).delete(synchronize_session=False)
+                db.query(MoneyStatement).filter(MoneyStatement.id.in_(p_stmt_ids)).delete(synchronize_session=False)
+                db.flush()
+
+        manual_txs_payload = (
+            [
+                {
+                    "date": t["date"],
+                    "description": t["description"],
+                    "amount_in": from_cents(t["amount_in_cents"]),
+                    "amount_out": from_cents(t["amount_out_cents"]),
+                }
+                for t in pre_txs
+            ]
+            if pre_txs
+            else None
+        )
+        res = create_statement_from_upload(
+            db,
+            client_id=client_id,
+            stmt_type=stype,
+            month=use_month,
+            currency="EUR",
+            opening_balance=from_cents(int(meta.get("opening_balance_cents") or 0)),
+            closing_balance=from_cents(int(meta.get("closing_balance_cents") or 0)),
+            file_bytes=file_bytes,
+            filename=filename,
+            file_url=file_url,
+            drive_file_id=drive_file_id,
+            bank_name=meta.get("bank_name") or "Bank Statement",
+            bic=meta.get("bic") or "",
+            iban=use_iban,
+            account_no=meta.get("account_no") or "",
+            cash_method="Cash book" if stype == "cash" else "",
+            custodian="Main Register" if stype == "cash" else "",
+            period_from=meta.get("period_from") or "",
+            period_to=meta.get("period_to") or "",
+            uploaded_by=uploaded_by,
+            manual_transactions=manual_txs_payload,
+            replace_existing=True,
+            allow_unverified_iban=True,
+        )
+        return {
+            "kind": "statement",
+            "status": "new_account_created" if new_account_created else "statement",
+            "statement_id": res.get("id") or (res.get("statement") or {}).get("id"),
+            "account_id": resolved_account_id or res.get("account_id") or "",
+            "iban": use_iban,
+            "new_account_created": new_account_created,
+            "message": (
+                f"New bank account ({meta.get('bank_name') or 'Bank'} ···· {use_iban[-4:]}) created automatically — marked 'New, please check' for admin."
+                if new_account_created
+                else ""
+            ),
+        }
+
+    # Mutual exclusivity: if classified as receipt/invoice, remove any prior MoneyStatement rows for (client_id, drive_file_id)
+    if drive_file_id:
+        stale_stmts = (
+            db.query(MoneyStatement)
+            .filter(MoneyStatement.client_id == client_id, MoneyStatement.drive_file_id == drive_file_id)
+            .all()
+        )
+        if stale_stmts:
+            stale_stmt_ids = [s.id for s in stale_stmts]
+            stale_tx_ids = [
+                t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(stale_stmt_ids)).all()
+            ]
+            if stale_tx_ids:
+                db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(stale_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(stale_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(stale_tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(stale_stmt_ids)).delete(synchronize_session=False)
+            db.query(MoneyStatement).filter(MoneyStatement.id.in_(stale_stmt_ids)).delete(synchronize_session=False)
+            db.flush()
+
+    # Otherwise: Receipt / Invoice bundle -> per-page MoneyDocument rows
+    from app.models import ClientAccount
+    from app.services.paddle_ocr_service import extract_receipt_items_from_ocr_record
+
+    client_acct = db.query(ClientAccount).filter(ClientAccount.client_folder == client_id).first()
+    client_company_name = client_acct.company_name if client_acct else None
+
+    items = extract_receipt_items_from_ocr_record(
+        ocr_record or {"raw_text": raw_text, "entities": {}},
+        filename,
+        fallback_date=f"{month}-01" if re.match(r"^\d{4}-\d{2}$", month or "") else "",
+        client_company_name=client_company_name,
+    )
+    # Delete any prior MoneyDocument rows for (client_id, drive_file_id) so re-processing replaces stale 0.00 rows cleanly
+    if drive_file_id:
+        prior_docs = (
+            db.query(MoneyDocument)
+            .filter(MoneyDocument.client_id == client_id, MoneyDocument.drive_file_id == drive_file_id)
+            .all()
+        )
+        if prior_docs:
+            prior_ids = [d.id for d in prior_docs]
+            db.query(MoneyMatch).filter(MoneyMatch.document_id.in_(prior_ids)).delete(synchronize_session=False)
+            db.query(MoneyDocument).filter(MoneyDocument.id.in_(prior_ids)).delete(synchronize_session=False)
+            db.flush()
+
+    created_ids: list[str] = []
+    for item in items:
+        pg_label = item.get("page_label") or f"p.{item.get('page', 1)}"
+        page_filename = filename if len(items) == 1 else f"{filename} ({pg_label})"
+        raw_cents = item.get("amount_cents")
+        amt_cents = int(raw_cents) if raw_cents is not None else to_cents(item.get("amount") or "0")
+        vendor_val = str(item.get("vendor") or item.get("counterparty") or "")[:190]
+        date_val = str(item.get("date") or item.get("document_date") or "")[:20]
+        month_val = (date_val[:7] if len(date_val) >= 7 else "") or month or datetime.utcnow().strftime("%Y-%m")
+        doc_type_val = str(item.get("doc_class") or document_type or "receipt")[:100]
+
+        doc_id = str(uuid.uuid4())
+        doc = MoneyDocument(
+            id=doc_id,
+            client_id=client_id,
+            drive_file_id=drive_file_id or doc_id,
+            filename=page_filename,
+            document_type=doc_type_val,
+            vendor=vendor_val,
+            date=date_val,
+            amount_cents=amt_cents,
+            currency=str(item.get("currency") or "EUR")[:8],
+            month=month_val,
+            file_url=file_url,
+        )
+        db.add(doc)
+        created_ids.append(doc_id)
+    db.commit()
+    run_reconciliation_checks(db, client_id)
+    try:
+        from app.ws_events import publish_event
+        publish_event("money_tracking_updated", client_folder=client_id)
+        publish_event("client_area_updated", area="fibu", client_folder=client_id)
+    except Exception:
+        pass
+    return {"kind": "documents", "document_ids": created_ids}
