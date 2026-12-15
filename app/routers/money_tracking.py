@@ -1449,7 +1449,13 @@ def get_admin_client_money_detail(
     status: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
-    accounts = db.query(MoneyAccount).filter(MoneyAccount.client_id == client_id, MoneyAccount.active.is_(True)).all()
+    all_accounts = db.query(MoneyAccount).filter(MoneyAccount.client_id == client_id, MoneyAccount.active.is_(True)).all()
+    accounts = all_accounts
+    if stmt_type in {"bank", "cash"}:
+        accounts = [a for a in accounts if a.type == stmt_type]
+    if iban and iban != "all":
+        norm_filter_iban = normalize_iban(iban)
+        accounts = [a for a in accounts if normalize_iban(a.iban) == norm_filter_iban]
     all_client_stmts = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_id).order_by(MoneyStatement.month.asc()).all()
 
     stmt_q = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_id)
@@ -1473,9 +1479,52 @@ def get_admin_client_money_detail(
     transactions = tx_q.order_by(MoneyTransaction.date.desc()).all()
 
     all_matches = db.query(MoneyMatch).filter(MoneyMatch.client_id == client_id).all()
-    docs = db.query(MoneyDocument).filter(MoneyDocument.client_id == client_id).all()
-    doc_map = {d.id: d for d in docs}
-    linked_doc_ids = {m.document_id for m in all_matches if m.status == "confirmed"}
+    all_docs = db.query(MoneyDocument).filter(MoneyDocument.client_id == client_id).all()
+
+    def _is_cash_doc_type(doc_obj: MoneyDocument) -> bool:
+        dt = (doc_obj.document_type or "").lower()
+        fn = (doc_obj.filename or "").lower()
+        return any(tok in dt for tok in ("cash", "z_report", "z-report", "kassen")) or "cash" in fn
+
+    all_stmt_type_by_id = {s.id: s.type for s in all_client_stmts}
+    all_tx_stmt_type: dict[str, str] = {}
+    for t_row in db.query(MoneyTransaction.id, MoneyTransaction.statement_id).filter(MoneyTransaction.client_id == client_id).all():
+        all_tx_stmt_type[t_row[0]] = all_stmt_type_by_id.get(t_row[1], "")
+
+    doc_matched_types: dict[str, set[str]] = {}
+    doc_matched_tx_ids: dict[str, set[str]] = {}
+    for m in all_matches:
+        if m.status == "rejected":
+            continue
+        st_t = all_tx_stmt_type.get(m.transaction_id, "")
+        if st_t:
+            doc_matched_types.setdefault(m.document_id, set()).add(st_t)
+        doc_matched_tx_ids.setdefault(m.document_id, set()).add(m.transaction_id)
+
+    filtered_tx_ids_set = {t.id for t in transactions}
+    docs = []
+    for d in all_docs:
+        if stmt_type == "cash":
+            if not (_is_cash_doc_type(d) or "cash" in doc_matched_types.get(d.id, set())):
+                continue
+        elif stmt_type == "bank":
+            if _is_cash_doc_type(d) and "bank" not in doc_matched_types.get(d.id, set()):
+                continue
+        if month and month != "all":
+            matched_in_month = bool(doc_matched_tx_ids.get(d.id, set()) & filtered_tx_ids_set)
+            if (d.month or "") != month and not matched_in_month:
+                continue
+        if iban and iban != "all":
+            norm_filter_iban = normalize_iban(iban)
+            matched_in_iban = bool(doc_matched_tx_ids.get(d.id, set()) & filtered_tx_ids_set)
+            doc_ibans = {normalize_iban(x) for x in (d.extracted_ibans or []) if x}
+            if not matched_in_iban and norm_filter_iban not in doc_ibans:
+                continue
+        docs.append(d)
+
+    doc_map = {d.id: d for d in all_docs}
+    visible_doc_ids = {d.id for d in docs}
+    linked_doc_ids = {m.document_id for m in all_matches if m.status == "confirmed" and m.document_id in visible_doc_ids}
 
     matches_by_tx: dict[str, list[dict[str, Any]]] = {}
     suggested_by_tx: dict[str, list[dict[str, Any]]] = {}
@@ -1518,6 +1567,23 @@ def get_admin_client_money_detail(
             alert_q = alert_q.filter(MoneyAlert.month == month)
         alerts = alert_q.order_by(MoneyAlert.resolved.asc(), MoneyAlert.created_at.desc()).all()
     sev_order = {"red": 0, "yellow": 1, "info": 2}
+    if stmt_type == "cash":
+        cash_stmt_ids = {s.id for s in all_client_stmts if s.type == "cash"}
+        bank_only_alert_types = {"iban_mismatch", "missing_statement"}
+        alerts = [
+            a for a in alerts
+            if a.type not in bank_only_alert_types
+            and (not a.statement_id or a.statement_id in cash_stmt_ids)
+            and (a.type != "orphan_document" or any((d.month or "") == (a.month or "") for d in docs))
+        ]
+    elif stmt_type == "bank":
+        bank_stmt_ids = {s.id for s in all_client_stmts if s.type == "bank"}
+        cash_only_alert_types = {"negative_cash_balance", "cash_gap", "future_cash_date"}
+        alerts = [
+            a for a in alerts
+            if a.type not in cash_only_alert_types
+            and (not a.statement_id or a.statement_id in bank_stmt_ids)
+        ]
     alerts.sort(key=lambda a: (a.resolved, sev_order.get(a.severity, 3)))
 
     audit_logs = (
@@ -1586,9 +1652,12 @@ def get_admin_client_money_detail(
         return "Not found on this statement"
 
     def _compute_tx_result_label(t: MoneyTransaction) -> str:
-        if t.amount_in_cents > 0 and t.amount_out_cents == 0:
-            return "Incoming payment"
         linked = matches_by_tx.get(t.id) or []
+        if t.amount_in_cents > 0 and t.amount_out_cents == 0:
+            st_obj = stmt_map.get(t.statement_id)
+            if st_obj and st_obj.type == "cash" and not linked:
+                return "No receipt linked"
+            return "Incoming payment"
         if t.status == "matched":
             if linked:
                 return f"Matched ({linked[0]['filename']})"
@@ -1604,9 +1673,9 @@ def get_admin_client_money_detail(
     notice_types = {"notice", "reminder", "court_document"}
     notices_docs = [d for d in docs if (d.document_type or "").lower() in notice_types]
 
-    # Monthly flow & top counterparties for Overview tab
+    # Monthly flow & top counterparties for Overview tab (strictly respects active filters)
     monthly_flow_map: dict[str, dict[str, int]] = {}
-    for s in all_client_stmts:
+    for s in statements:
         if s.type == "bank" and s.iban_mismatch:
             continue
         bucket = monthly_flow_map.setdefault(s.month, {"in": 0, "out": 0})
@@ -1661,6 +1730,104 @@ def get_admin_client_money_detail(
     ])
     data_version = hashlib.sha256(version_seed.encode("utf-8")).hexdigest()[:10]
 
+    # Condition 1: Calculate each cash box separately (opening + in - out), then sum closing balances across boxes
+    cash_boxes: dict[str, list[MoneyStatement]] = {}
+    for cs in sorted(cash_stmts, key=lambda s: (s.month or "", s.period_from or "", str(s.created_at or ""))):
+        key = cs.account_id or cs.custodian or cs.cash_method or "cash"
+        cash_boxes.setdefault(key, []).append(cs)
+    cash_closing_total_cents = 0
+    for box_stmts in cash_boxes.values():
+        first_open = int(box_stmts[0].opening_balance_cents or 0)
+        box_stmt_ids = {s.id for s in box_stmts}
+        box_in = sum(int(t.amount_in_cents) for t in cash_txs if t.statement_id in box_stmt_ids)
+        box_out = sum(int(t.amount_out_cents) for t in cash_txs if t.statement_id in box_stmt_ids)
+        if any(t.statement_id in box_stmt_ids for t in cash_txs):
+            cash_closing_total_cents += (first_open + box_in - box_out)
+        else:
+            cash_closing_total_cents += int(box_stmts[-1].closing_balance_cents or 0)
+
+    # Condition 3 & 4: Sync 'missing_receipts' alert count & amount with exact filtered transactions (keeping bank items included)
+    filtered_unmatched = [
+        t for t in reportable_transactions
+        if t.amount_out_cents > 0 and t.status in ("unmatched", "partial")
+    ]
+    filtered_unexplained_cents = sum(
+        max(0, int(t.amount_out_cents) - int(t.explained_amount_cents))
+        for t in filtered_unmatched
+    )
+    visible_stmt_ids = {s.id for s in statements}
+    cash_only_stmt_ids = {s.id for s in cash_stmts}
+    filtered_alerts: list[MoneyAlert] = []
+    stored_mr_alert: MoneyAlert | None = None
+    for al in alerts:
+        if al.type == "missing_receipts" and not al.resolved:
+            if stored_mr_alert is None:
+                stored_mr_alert = al
+            continue
+        if al.type in {"duplicate_tx", "duplicate_transactions"}:
+            has_dup_in_scope = any(
+                t.duplicate_flag and (not al.month or (t.date or "").startswith(al.month))
+                for t in reportable_transactions
+            )
+            if not has_dup_in_scope:
+                continue
+        if al.type == "round_amount_outlier":
+            has_round_in_scope = any(
+                t.amount_out_cents >= 50000
+                and t.amount_out_cents % 10000 == 0
+                and t.status != "matched"
+                and (not al.month or (t.date or "").startswith(al.month))
+                for t in reportable_transactions
+            )
+            if not has_round_in_scope:
+                continue
+        if al.type == "currency_mismatch":
+            scoped_currencies = {s.currency for s in statements if s.currency and s.id not in excluded_stmt_ids}
+            if not scoped_currencies or not any(d.currency and d.currency not in scoped_currencies for d in docs):
+                continue
+        if stmt_type == "cash":
+            if al.statement_id and al.statement_id not in cash_only_stmt_ids:
+                continue
+            if not al.statement_id and al.type in {
+                "balance_mismatch",
+                "balance_continuity",
+                "iban_mismatch",
+                "new_account_check",
+                "cross_client_iban",
+                "withdrawal_not_in_cash",
+            }:
+                continue
+            if not statements and not reportable_transactions and not docs:
+                continue
+        elif stmt_type == "bank":
+            if al.statement_id and al.statement_id not in visible_stmt_ids:
+                continue
+            if not al.statement_id and al.type in {"negative_cash_balance", "future_cash_date"}:
+                continue
+        elif (month and month != "all") or (iban and iban != "all"):
+            if al.statement_id and al.statement_id not in visible_stmt_ids:
+                continue
+        filtered_alerts.append(al)
+    if filtered_unmatched:
+        mr_msg = f"{len(filtered_unmatched)} transaction(s) missing receipts ({from_cents(filtered_unexplained_cents)} {currency} unexplained)"
+        mr_sev = "yellow" if all(t.status == "partial" for t in filtered_unmatched) else "red"
+        if stored_mr_alert is not None:
+            stored_mr_alert.message = mr_msg
+            stored_mr_alert.severity = mr_sev
+            mr_alert = stored_mr_alert
+        else:
+            mr_alert = MoneyAlert(
+                id=f"alert-mr-{(month or 'all')}-{(stmt_type or 'all')}",
+                client_id=client_id,
+                month=(month if month and month != "all" else (statements[0].month if statements else "")),
+                type="missing_receipts",
+                severity=mr_sev,
+                message=mr_msg,
+                resolved=False,
+            )
+        filtered_alerts.insert(0, mr_alert)
+    alerts = filtered_alerts
+
     return {
         "client_id": client_id,
         "client_name": client_name,
@@ -1692,7 +1859,7 @@ def get_admin_client_money_detail(
             "accounts_count": sum(1 for a in accounts if a.type == "cash"),
             "statements_count": len(cash_stmts),
             "entries_count": len(cash_txs),
-            "closing_balance": from_cents(sum(int(s.closing_balance_cents) for s in cash_stmts)),
+            "closing_balance": from_cents(cash_closing_total_cents),
             "total_in": from_cents(sum(int(t.amount_in_cents) for t in cash_txs)),
             "total_out": from_cents(sum(int(t.amount_out_cents) for t in cash_txs)),
         },
@@ -1976,6 +2143,18 @@ def manual_match_transaction(
     statement = db.get(MoneyStatement, tx.statement_id)
     if statement and statement.type == "bank" and statement.iban_mismatch:
         raise HTTPException(422, "This transaction is from an IBAN-mismatched statement and is excluded from account matching.")
+    if statement and statement.type == "cash":
+        # Condition 9: A receipt already matched to bank cannot be reused on cash
+        existing_bank_match = (
+            db.query(MoneyMatch)
+            .filter(MoneyMatch.document_id == doc.id, MoneyMatch.status == "confirmed")
+            .all()
+        )
+        for bm in existing_bank_match:
+            btx = db.get(MoneyTransaction, bm.transaction_id)
+            bst = db.get(MoneyStatement, btx.statement_id) if btx else None
+            if bst and bst.type == "bank":
+                raise HTTPException(409, "This receipt is already matched to a bank transaction and cannot be reused for cash.")
 
     amt_cents = _cents(payload.matched_amount, "matched amount") if payload.matched_amount else min(int(tx.amount_out_cents), int(doc.amount_cents))
     if amt_cents <= 0:
@@ -2486,7 +2665,13 @@ def delete_money_statement_cascade(
     did = stmt.drive_file_id
     fname = stmt.filename
 
-    tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == stmt.id).all()]
+    tx_rows = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == stmt.id).all()
+    tx_ids = [t.id for t in tx_rows]
+    entry_rec_ids = {
+        t.note.replace("Client cash entry ", "", 1).strip()
+        for t in tx_rows
+        if (t.note or "").startswith("Client cash entry ")
+    }
     if tx_ids:
         db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
         db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(tx_ids)).delete(synchronize_session=False)
@@ -2499,7 +2684,11 @@ def delete_money_statement_cascade(
         delete_matching_ocr_records(client_folder=cid, filename=fname)
     for rec in db.query(ClientAreaRecord).filter(ClientAreaRecord.client_folder == cid, ClientAreaRecord.area == "fibu").all():
         rdata = rec.data if isinstance(rec.data, dict) else {}
-        if (did and str(rdata.get("file_id") or "") == did) or (fname and str(rdata.get("file_name") or "") == fname):
+        if (
+            str(rec.id) in entry_rec_ids
+            or (did and str(rdata.get("file_id") or "") == did)
+            or (fname and str(rdata.get("file_name") or "") == fname)
+        ):
             db.delete(rec)
 
     db.commit()
@@ -2508,6 +2697,61 @@ def delete_money_statement_cascade(
     publish_event("client_area_updated", client_folder=cid)
     publish_event("files_updated", client_folder=cid)
     return {"ok": True, "deleted_statement_id": statement_id}
+
+
+@router.delete("/admin/transactions/{tx_id}")
+def delete_money_transaction_cascade(
+    tx_id: str,
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Delete a single MoneyTransaction (admin-only), recalculate parent statement, and remove linked ClientAreaRecord if it was a client cash entry."""
+    from app.models import ClientAreaRecord
+    from app.ws_events import publish_event
+
+    tx = db.get(MoneyTransaction, tx_id)
+    if not tx:
+        raise HTTPException(404, "Transaction not found.")
+    cid = tx.client_id
+    sid = tx.statement_id
+    tx_note = tx.note or ""
+
+    db.query(MoneyMatch).filter(MoneyMatch.transaction_id == tx.id).delete(synchronize_session=False)
+    db.query(MoneyAlert).filter(MoneyAlert.transaction_id == tx.id).delete(synchronize_session=False)
+    db.delete(tx)
+
+    if tx_note.startswith("Client cash entry "):
+        entry_rec_id = tx_note.replace("Client cash entry ", "", 1).strip()
+        for rec in db.query(ClientAreaRecord).filter(
+            ClientAreaRecord.client_folder == cid,
+            ClientAreaRecord.area == "fibu",
+        ).all():
+            if str(rec.id) == entry_rec_id:
+                db.delete(rec)
+
+    db.flush()
+    if sid:
+        parent_stmt = db.get(MoneyStatement, sid)
+        if parent_stmt is not None:
+            remaining = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == sid).all()
+            if not remaining and parent_stmt.source == "manual":
+                db.query(MoneyAlert).filter(MoneyAlert.statement_id == sid).delete(synchronize_session=False)
+                db.delete(parent_stmt)
+            else:
+                parent_stmt.total_in_cents = sum(item.amount_in_cents for item in remaining)
+                parent_stmt.total_out_cents = sum(item.amount_out_cents for item in remaining)
+                if parent_stmt.source == "manual":
+                    parent_stmt.closing_balance_cents = (
+                        parent_stmt.opening_balance_cents
+                        + parent_stmt.total_in_cents
+                        - parent_stmt.total_out_cents
+                    )
+
+    db.commit()
+    run_reconciliation_checks(db, cid)
+    publish_event("money_tracking_updated", client_folder=cid)
+    publish_event("client_area_updated", client_folder=cid)
+    return {"ok": True, "deleted_transaction_id": tx_id}
 
 
 @router.delete("/admin/documents/{doc_id}")
@@ -2714,14 +2958,19 @@ def cleanup_client_money_data(
             db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(o_stmt_ids)).delete(synchronize_session=False)
             db.query(MoneyStatement).filter(MoneyStatement.id.in_(o_stmt_ids)).delete(synchronize_session=False)
 
-    # Deduplicate duplicate statements for the same (type, normalized_iban, month, opening, closing)
+    # Normalize any YYYY-MM-DD statement months to YYYY-MM and deduplicate duplicate statements
     all_stmts_clean = (
         db.query(MoneyStatement)
         .filter(MoneyStatement.client_id == cid)
         .order_by(MoneyStatement.created_at.desc())
         .all()
     )
+    for st in all_stmts_clean:
+        if st.month and len(st.month) > 7 and re.match(r"^\d{4}-\d{2}", st.month):
+            st.month = st.month[:7]
+
     seen_stmt_sigs: set[tuple[str, str, str, int, int]] = set()
+    seen_cash_file_sigs: set[tuple[str, str, str]] = set()
     dup_stmt_ids: list[str] = []
     for st in all_stmts_clean:
         sig = (
@@ -2731,10 +2980,17 @@ def cleanup_client_money_data(
             int(st.opening_balance_cents or 0),
             int(st.closing_balance_cents or 0),
         )
-        if sig in seen_stmt_sigs:
+        cash_sig = (
+            st.type or "",
+            st.month or "",
+            (st.filename or "").strip().lower(),
+        )
+        if sig in seen_stmt_sigs or (st.type == "cash" and st.filename and cash_sig in seen_cash_file_sigs):
             dup_stmt_ids.append(st.id)
         else:
             seen_stmt_sigs.add(sig)
+            if st.type == "cash" and st.filename:
+                seen_cash_file_sigs.add(cash_sig)
     if dup_stmt_ids:
         d_tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(dup_stmt_ids)).all()]
         if d_tx_ids:
@@ -2743,6 +2999,50 @@ def cleanup_client_money_data(
             db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(d_tx_ids)).delete(synchronize_session=False)
         db.query(MoneyAlert).filter(MoneyAlert.statement_id.in_(dup_stmt_ids)).delete(synchronize_session=False)
         db.query(MoneyStatement).filter(MoneyStatement.id.in_(dup_stmt_ids)).delete(synchronize_session=False)
+
+    # Deduplicate duplicate MoneyAccount rows (e.g. duplicate Cash Book or duplicate IBAN)
+    active_accts = (
+        db.query(MoneyAccount)
+        .filter(MoneyAccount.client_id == cid, MoneyAccount.active.is_(True))
+        .all()
+    )
+    primary_acct_by_sig: dict[tuple[str, str, str], MoneyAccount] = {}
+    for acct in active_accts:
+        if acct.type == "bank" and acct.iban:
+            acct_sig = ("bank", normalize_iban(acct.iban), "")
+        else:
+            acct_sig = (
+                acct.type or "cash",
+                (acct.custodian or "").strip().lower(),
+                (acct.cash_method or "").strip().lower(),
+            )
+        primary = primary_acct_by_sig.get(acct_sig)
+        if primary is None:
+            primary_acct_by_sig[acct_sig] = acct
+        else:
+            for st in db.query(MoneyStatement).filter(MoneyStatement.account_id == acct.id).all():
+                st.account_id = primary.id
+            acct.active = False
+
+    # Deduplicate duplicate MoneyDocument rows (keep linked or newest)
+    all_docs_clean = db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).all()
+    confirmed_doc_ids = {
+        m.document_id
+        for m in db.query(MoneyMatch).filter(MoneyMatch.client_id == cid, MoneyMatch.status == "confirmed").all()
+    }
+    all_docs_clean.sort(key=lambda d: (0 if d.id in confirmed_doc_ids else 1, str(d.created_at or "")))
+    seen_doc_sigs: set[tuple[str, str, int]] = set()
+    for doc_row in all_docs_clean:
+        doc_sig = (
+            (doc_row.filename or "").strip().lower(),
+            doc_row.month or "",
+            int(doc_row.amount_cents or 0),
+        )
+        if doc_sig in seen_doc_sigs:
+            db.query(MoneyMatch).filter(MoneyMatch.document_id == doc_row.id).delete(synchronize_session=False)
+            db.delete(doc_row)
+        else:
+            seen_doc_sigs.add(doc_sig)
 
     valid_stmt_ids = [
         row[0]
@@ -3012,4 +3312,170 @@ def approve_new_money_account(
     except Exception:
         pass
     return {"ok": True, "account_id": acct.id, "client_id": acct.client_id}
+
+
+def _build_cash_repair_plan(db: Session, cid: str) -> dict[str, Any]:
+    """Inspect existing Cash statements & transactions and return old vs new repair preview without mutating DB."""
+    from app.services.money_tracking_service import _clean_cash_description
+
+    cash_stmts = (
+        db.query(MoneyStatement)
+        .filter(MoneyStatement.client_id == cid, MoneyStatement.type == "cash")
+        .order_by(MoneyStatement.created_at.desc())
+        .all()
+    )
+    stmt_changes: list[dict[str, Any]] = []
+    tx_changes: list[dict[str, Any]] = []
+    seen_cash_sigs: set[tuple[str, str]] = set()
+
+    for st in cash_stmts:
+        old_month = st.month or ""
+        new_month = old_month[:7] if len(old_month) > 7 and re.match(r"^\d{4}-\d{2}", old_month) else old_month
+        sig = (new_month, (st.filename or "").strip().lower())
+        is_dup = bool(st.filename and sig in seen_cash_sigs)
+        if st.filename:
+            seen_cash_sigs.add(sig)
+
+        st_txs = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == st.id).all()
+        t_in = sum(int(t.amount_in_cents) for t in st_txs)
+        t_out = sum(int(t.amount_out_cents) for t in st_txs)
+        new_diff = int(st.closing_balance_cents or 0) - (int(st.opening_balance_cents or 0) + t_in - t_out)
+        new_bal_status = "not_verified" if (st.balance_status == "not_verified") else ("verified" if new_diff == 0 else "mismatch")
+
+        if is_dup or new_month != old_month or new_bal_status != st.balance_status or t_in != st.total_in_cents or t_out != st.total_out_cents:
+            stmt_changes.append({
+                "statement_id": st.id,
+                "filename": st.filename,
+                "action": "delete_duplicate" if is_dup else "update",
+                "old": {
+                    "month": old_month,
+                    "opening": from_cents(st.opening_balance_cents),
+                    "closing": from_cents(st.closing_balance_cents),
+                    "total_in": from_cents(st.total_in_cents),
+                    "total_out": from_cents(st.total_out_cents),
+                    "balance_status": st.balance_status,
+                },
+                "new": None if is_dup else {
+                    "month": new_month,
+                    "opening": from_cents(st.opening_balance_cents),
+                    "closing": from_cents(st.closing_balance_cents),
+                    "total_in": from_cents(t_in),
+                    "total_out": from_cents(t_out),
+                    "balance_status": new_bal_status,
+                },
+            })
+
+        for t in st_txs:
+            cleaned_desc = _clean_cash_description(t.description or "")[:480]
+            if cleaned_desc != (t.description or ""):
+                tx_changes.append({
+                    "transaction_id": t.id,
+                    "statement_id": st.id,
+                    "old_description": t.description,
+                    "new_description": cleaned_desc,
+                })
+
+    return {
+        "client_id": cid,
+        "cash_statements_scanned": len(cash_stmts),
+        "statement_changes": stmt_changes,
+        "transaction_changes": tx_changes,
+        "has_changes": bool(stmt_changes or tx_changes),
+    }
+
+
+@router.get("/admin/client/{client_id}/cash-repair-preview", dependencies=[Depends(require_staff)])
+def preview_cash_repair(
+    client_id: str,
+    db: Session = Depends(get_db),
+):
+    """Admin-only dry-run preview showing old vs new values before repairing Cash records."""
+    return _build_cash_repair_plan(db, _safe_client_id(client_id))
+
+
+@router.post("/admin/client/{client_id}/cash-repair-apply", dependencies=[Depends(require_staff)])
+def apply_cash_repair(
+    client_id: str,
+    confirm: bool = Query(False),
+    staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    """Admin-only Cash repair: backs up existing Cash records first and applies only when confirm=true."""
+    cid = _safe_client_id(client_id)
+    plan = _build_cash_repair_plan(db, cid)
+    if not confirm:
+        return {"ok": False, "applied": False, "message": "Confirmation required (pass ?confirm=true after reviewing preview).", "preview": plan}
+
+    # Back up current cash statements & transactions to MoneyAuditLog before modifying
+    cash_stmts = db.query(MoneyStatement).filter(MoneyStatement.client_id == cid, MoneyStatement.type == "cash").all()
+    cash_stmt_ids = {s.id for s in cash_stmts}
+    cash_txs = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id.in_(list(cash_stmt_ids))).all() if cash_stmt_ids else []
+    backup_payload = {
+        "statements": [
+            {
+                "id": s.id,
+                "month": s.month,
+                "filename": s.filename,
+                "opening_cents": s.opening_balance_cents,
+                "closing_cents": s.closing_balance_cents,
+                "balance_status": s.balance_status,
+            }
+            for s in cash_stmts
+        ],
+        "transactions": [
+            {
+                "id": t.id,
+                "statement_id": t.statement_id,
+                "date": t.date,
+                "description": t.description,
+                "in_cents": t.amount_in_cents,
+                "out_cents": t.amount_out_cents,
+            }
+            for t in cash_txs
+        ],
+    }
+    db.add(MoneyAuditLog(
+        client_id=cid,
+        actor_role="admin",
+        actor_name=staff.get("username") or "Admin",
+        action="cash_repair_backup",
+        target_type="client",
+        target_id=cid,
+        note="Pre-repair backup of Cash statements and transactions",
+        before=backup_payload,
+        after=plan,
+    ))
+
+    for ch in plan["statement_changes"]:
+        st = db.get(MoneyStatement, ch["statement_id"])
+        if not st:
+            continue
+        if ch["action"] == "delete_duplicate":
+            d_tx_ids = [t.id for t in db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == st.id).all()]
+            if d_tx_ids:
+                db.query(MoneyMatch).filter(MoneyMatch.transaction_id.in_(d_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyAlert).filter(MoneyAlert.transaction_id.in_(d_tx_ids)).delete(synchronize_session=False)
+                db.query(MoneyTransaction).filter(MoneyTransaction.id.in_(d_tx_ids)).delete(synchronize_session=False)
+            db.query(MoneyAlert).filter(MoneyAlert.statement_id == st.id).delete(synchronize_session=False)
+            db.delete(st)
+        elif ch["new"]:
+            st.month = ch["new"]["month"]
+            st.total_in_cents = to_cents(ch["new"]["total_in"])
+            st.total_out_cents = to_cents(ch["new"]["total_out"])
+            st.balance_status = ch["new"]["balance_status"]
+
+    for tch in plan["transaction_changes"]:
+        tx = db.get(MoneyTransaction, tch["transaction_id"])
+        if tx:
+            tx.description = tch["new_description"]
+
+    db.flush()
+    run_reconciliation_checks(db, cid)
+    db.commit()
+    try:
+        from app.ws_events import publish_event
+        publish_event("money_tracking_updated", client_folder=cid)
+    except Exception:
+        pass
+    return {"ok": True, "applied": True, "backup_logged": True, "applied_summary": plan}
 

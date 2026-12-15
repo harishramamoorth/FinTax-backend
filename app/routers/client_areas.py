@@ -63,6 +63,15 @@ class ClientAreaStaffUpdate(BaseModel):
     data: dict[str, Any] | None = None
 
 
+class ClientAreaStaffCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_folder: str = Field(min_length=1, max_length=255)
+    record_type: str = Field(default="company_details", min_length=1, max_length=100)
+    status: Literal["draft", "submitted", "in_review", "needs_information", "approved", "done"] = "submitted"
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
 def _validate_area(area: str) -> None:
     if area not in AREA_KEYS:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Client area not found.")
@@ -416,17 +425,28 @@ def create_client_area_record(
                 "cash_book_page": "Paper cash book",
                 "receipt": "Receipt",
             }
-            already_ingested = (
-                db.query(MoneyDocument)
-                .filter(MoneyDocument.client_id == client.client_folder, MoneyDocument.drive_file_id == drive_file_id)
+            possible_drive_ids = {x for x in (drive_file_id, str(drive_file.drive_file_id or "").strip()) if x}
+            already_ingested_stmt = (
+                db.query(MoneyStatement)
+                .filter(
+                    MoneyStatement.client_id == client.client_folder,
+                    MoneyStatement.drive_file_id.in_(list(possible_drive_ids)),
+                )
                 .first()
-                is not None
-                or db.query(MoneyStatement)
-                .filter(MoneyStatement.client_id == client.client_folder, MoneyStatement.drive_file_id == drive_file_id)
-                .first()
-                is not None
             )
-            if matched_ocr is not None or (not already_ingested and document_group not in {"bank_statement", "cash_statement"}):
+            already_ingested_doc = (
+                db.query(MoneyDocument)
+                .filter(
+                    MoneyDocument.client_id == client.client_folder,
+                    MoneyDocument.drive_file_id.in_(list(possible_drive_ids)),
+                )
+                .first()
+            )
+            already_ingested = already_ingested_stmt is not None or already_ingested_doc is not None
+            if already_ingested_stmt is not None and document_group == "z_report" and already_ingested_stmt.type == "cash":
+                already_ingested_stmt.cash_method = "Z Report"
+                db.commit()
+            if not already_ingested and (matched_ocr is not None or document_group not in {"bank_statement", "cash_statement"}):
                 ingest_res = ingest_bookkeeping_upload_to_money_tracking(
                     db,
                     client_id=client.client_folder,
@@ -590,6 +610,33 @@ def delete_client_area_draft(
             db.query(MoneyMatch).filter(MoneyMatch.document_id == d.id).delete(synchronize_session=False)
             db.delete(d)
 
+        # Clean up typed cash_entry transactions linked via note = "Client cash entry <id>"
+        entry_note = f"Client cash entry {record.id}"
+        entry_txs = (
+            db.query(MoneyTransaction)
+            .filter(
+                MoneyTransaction.client_id == client_folder,
+                MoneyTransaction.note == entry_note,
+            )
+            .all()
+        )
+        affected_stmt_ids = {t.statement_id for t in entry_txs if t.statement_id}
+        for t in entry_txs:
+            db.query(MoneyMatch).filter(MoneyMatch.transaction_id == t.id).delete(synchronize_session=False)
+            db.delete(t)
+        db.flush()
+        for sid in affected_stmt_ids:
+            parent_stmt = db.get(MoneyStatement, sid)
+            if parent_stmt is None:
+                continue
+            remaining = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == sid).all()
+            if not remaining and parent_stmt.source == "manual":
+                db.delete(parent_stmt)
+            else:
+                parent_stmt.total_in_cents = sum(item.amount_in_cents for item in remaining)
+                parent_stmt.total_out_cents = sum(item.amount_out_cents for item in remaining)
+                parent_stmt.closing_balance_cents = parent_stmt.total_in_cents - parent_stmt.total_out_cents
+
     db.delete(record)
     db.commit()
     if record_type == "bookkeeping_submission":
@@ -606,6 +653,7 @@ def delete_client_area_draft(
         except Exception:
             pass
         publish_event("money_tracking_updated", client_folder=client_folder)
+        publish_event("files_updated", client_folder=client_folder)
     publish_event(
         "client_area_updated",
         client_folder=client_folder,
@@ -671,6 +719,37 @@ def mark_client_area_record_paid(
     db.commit()
     db.refresh(record)
     _publish_area_change(record, "paid")
+    return _serialize(record)
+
+
+@router.post("/staff/{area}/records", status_code=status.HTTP_201_CREATED)
+def create_client_area_record_by_staff(
+    area: str,
+    request: ClientAreaStaffCreate,
+    _staff: dict[str, Any] = Depends(require_staff),
+    db: Session = Depends(get_db),
+):
+    _validate_area(area)
+    client_account = (
+        db.query(ClientAccount)
+        .filter(ClientAccount.client_folder == request.client_folder)
+        .first()
+    )
+    if client_account is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Client account not found.")
+    data = dict(request.data or {})
+    _validate_record_data(data)
+    record = ClientAreaRecord(
+        client_folder=request.client_folder,
+        area=area,
+        record_type=request.record_type,
+        status=request.status,
+        data=data,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    _publish_area_change(record, "staff_create")
     return _serialize(record)
 
 
@@ -781,6 +860,33 @@ def delete_client_area_record_by_staff(
             db.query(MoneyMatch).filter(MoneyMatch.document_id == d.id).delete(synchronize_session=False)
             db.delete(d)
 
+        # Clean up typed cash_entry transactions linked via note = "Client cash entry <id>"
+        entry_note = f"Client cash entry {record.id}"
+        entry_txs = (
+            db.query(MoneyTransaction)
+            .filter(
+                MoneyTransaction.client_id == client_folder,
+                MoneyTransaction.note == entry_note,
+            )
+            .all()
+        )
+        affected_stmt_ids = {t.statement_id for t in entry_txs if t.statement_id}
+        for t in entry_txs:
+            db.query(MoneyMatch).filter(MoneyMatch.transaction_id == t.id).delete(synchronize_session=False)
+            db.delete(t)
+        db.flush()
+        for sid in affected_stmt_ids:
+            parent_stmt = db.get(MoneyStatement, sid)
+            if parent_stmt is None:
+                continue
+            remaining = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == sid).all()
+            if not remaining and parent_stmt.source == "manual":
+                db.delete(parent_stmt)
+            else:
+                parent_stmt.total_in_cents = sum(item.amount_in_cents for item in remaining)
+                parent_stmt.total_out_cents = sum(item.amount_out_cents for item in remaining)
+                parent_stmt.closing_balance_cents = parent_stmt.total_in_cents - parent_stmt.total_out_cents
+
     db.delete(record)
     db.commit()
     if record_type == "bookkeeping_submission":
@@ -797,6 +903,7 @@ def delete_client_area_record_by_staff(
         except Exception:
             pass
         publish_event("money_tracking_updated", client_folder=client_folder)
+        publish_event("files_updated", client_folder=client_folder)
     publish_event(
         "client_area_updated",
         client_folder=client_folder,

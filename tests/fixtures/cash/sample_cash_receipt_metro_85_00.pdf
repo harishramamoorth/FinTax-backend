@@ -1,0 +1,45 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 329 >>
+stream
+BT
+/F1 11 Tf
+50 780 Td
+18 TL
+(METRO Deutschland GmbH) Tj
+T* (KASSENBON / BARQUITTUNG) Tj
+T* (Beleg-Nr.: M-2026-8841) Tj
+T* (Datum: 10.12.2026) Tj
+T* (Bueromaterial / Kopierpapier & Ordner) Tj
+T* (Nettobetrag:    71,43 EUR) Tj
+T* (MwSt 19%:       13,57 EUR) Tj
+T* (Gesamtbetrag:   85,00 EUR) Tj
+T* (Zahlungsart: Bar bezahlt) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000000621 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+689
+%%EOF

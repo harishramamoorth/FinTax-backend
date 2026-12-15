@@ -1941,3 +1941,254 @@ def test_reconciliation_pdf_report_filters_provisional_versions_and_totals(clien
     finally:
         db.close()
         db_dependency.close()
+
+
+def test_difficult_german_cash_book_pdf_ingestion_and_matching(client: TestClient):
+    from app.models import MoneyDocument, MoneyStatement, MoneyTransaction
+    from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_022_cash_pdf"
+        cash_pdf_text = (
+            "Kassenbuch Monat 06/2026\n"
+            "Anfangsbestand vom 01.06.2026: 500,00 E\n"
+            "02.06.2026 K-001 Barverkauf Tagesumsatz 1.250,00 E\n"
+            "05.06.2026 K-002 Metro Cash & Carry Einkauf 185,40 A\n"
+            "10.06.2026 K-003 Hanas Bazaar BAR 49,71 A\n"
+            "15.06.2026 K-004 Trinkgeld / Einlage 100,00 H\n"
+            "Endbestand vom 30.06.2026: 1.614,89 E\n"
+        )
+        # Upload as cash_book_page (even when filename does not say 'kassenbuch')
+        res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=cash_pdf_text.encode("utf-8"),
+            filename="June_Register_Scan.pdf",
+            ocr_record={"raw_text": cash_pdf_text},
+            document_type="cash_book_page",
+            document_group="cash_book_page",
+            month="2026-06",
+            drive_file_id="drive-cash-pdf-1",
+        )
+        assert res["kind"] == "statement"
+        assert res["iban"] == ""
+        stmt = db.query(MoneyStatement).filter(MoneyStatement.client_id == cid).first()
+        assert stmt is not None
+        assert stmt.type == "cash"
+        assert stmt.iban == ""
+        assert stmt.opening_balance_cents == 50000
+        assert stmt.closing_balance_cents == 161489
+        assert stmt.total_in_cents == 135000
+        assert stmt.total_out_cents == 23511
+        assert stmt.balance_diff_cents == 0
+        assert stmt.balance_status == "verified"
+
+        txs = db.query(MoneyTransaction).filter(MoneyTransaction.client_id == cid).all()
+        assert len(txs) == 4
+
+        # Upload a matching cash_receipt -> must route to MoneyDocument and auto-match Hanas Bazaar 49,71
+        rec_res = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=b"Hanas Bazaar 49,71 BAR",
+            filename="hanas_bar.pdf",
+            ocr_record={
+                "pages": [
+                    "Hanas Bazaar\nDatum: 10.06.2026\nZahlart: BAR\nGesamtbetrag: 49,71 EUR"
+                ]
+            },
+            document_type="cash_receipt",
+            document_group="cash_receipt",
+            month="2026-06",
+            drive_file_id="drive-cash-rec-1",
+        )
+        assert rec_res["kind"] == "documents"
+        assert db.query(MoneyDocument).filter(MoneyDocument.client_id == cid).count() == 1
+        hanas_tx = next(t for t in txs if "Hanas" in t.description)
+        db.refresh(hanas_tx)
+        assert hanas_tx.status == "matched"
+        assert hanas_tx.explained_amount_cents == 4971
+    finally:
+        db.close()
+        db_dependency.close()
+
+
+def test_cash_tracking_only_preserves_bank_totals_and_covers_all_rules(client: TestClient):
+    from app.models import MoneyAuditLog, MoneyDocument, MoneyMatch, MoneyStatement, MoneyTransaction
+    from app.services.money_tracking_service import create_statement_from_upload, ingest_bookkeeping_upload_to_money_tracking
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        cid = "05_023_cash_only_suite"
+        # 1. Seed a Bank statement + bank-matched receipt and record baseline
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="bank",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="5000.00",
+            closing_balance="4881.00",
+            file_bytes=b"%PDF-1.4\nbank-baseline",
+            filename="bank_june.pdf",
+            bank_name="Volksbank",
+            iban="DE69501900006000434602",
+            manual_transactions=[
+                {"date": "2026-06-10", "description": "Telekom Invoice", "amount_in": "0.00", "amount_out": "119.00"},
+            ],
+            replace_existing=True,
+        )
+        bank_doc = MoneyDocument(
+            id="doc-bank-locked",
+            client_id=cid,
+            filename="telekom_bank.pdf",
+            document_type="invoice",
+            vendor="Telekom",
+            date="2026-06-10",
+            amount_cents=11900,
+            currency="EUR",
+            month="2026-06",
+        )
+        db.add(bank_doc)
+        db.commit()
+
+        from app.services.money_tracking_service import run_reconciliation_checks
+        run_reconciliation_checks(db, cid)
+        db.commit()
+
+        bank_before = client.get(f"/api/money/admin/client/{cid}?type=bank").json()
+        bank_snapshot = (
+            bank_before["bank"],
+            bank_before["summary"],
+            len(bank_before["alerts"]),
+            len(bank_before["transactions"]),
+        )
+
+        # 2. Wrapped Anfangsbestand / Endbestand on next line + separator stripping + identical cash payments kept
+        wrapped_cash = (
+            "Kassenbuch Monat 06/2026\n"
+            "Anfangsbestand am 01.06.2026\n"
+            "200,00\n"
+            "02.06.2026 Barverkauf --- === 100,00 E\n"
+            "05.06.2026 Coffee Shop 10,00 A\n"
+            "05.06.2026 Coffee Shop 10,00 A\n"
+            "Endbestand am 30.06.2026\n"
+            "280,00\n"
+        )
+        res_wrap = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=wrapped_cash.encode("utf-8"),
+            filename="wrapped_cash.pdf",
+            ocr_record={"raw_text": wrapped_cash},
+            document_type="cash_book_page",
+            document_group="cash_book_page",
+            month="2026-06",
+            drive_file_id="drive-cash-wrap-1",
+        )
+        assert res_wrap["kind"] == "statement"
+        wrap_stmt = db.get(MoneyStatement, res_wrap["statement_id"])
+        assert wrap_stmt is not None
+        assert wrap_stmt.opening_balance_cents == 20000
+        assert wrap_stmt.closing_balance_cents == 28000
+        assert wrap_stmt.balance_status == "verified"
+        assert wrap_stmt.cash_method == "Paper OCR"
+        wrap_txs = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == wrap_stmt.id).all()
+        assert len(wrap_txs) == 3  # Both identical 10,00 Coffee Shop rows preserved
+        assert all("---" not in t.description and "===" not in t.description for t in wrap_txs)
+
+        # Duplicate upload of exact same cash statement is replaced/deduplicated (no 2 statements)
+        ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=wrapped_cash.encode("utf-8"),
+            filename="wrapped_cash.pdf",
+            ocr_record={"raw_text": wrapped_cash},
+            document_type="cash_book_page",
+            document_group="cash_book_page",
+            month="2026-06",
+            drive_file_id="drive-cash-wrap-2",
+        )
+        assert db.query(MoneyStatement).filter(MoneyStatement.client_id == cid, MoneyStatement.type == "cash").count() == 1
+
+        # 3. Missing opening balance -> "Not verified", never 0.00 verified
+        no_open_txt = "Kassenbuch Monat 07/2026\n05.07.2026 K-001 Snack 15,00 A\nEndbestand 100,00"
+        res_no_open = ingest_bookkeeping_upload_to_money_tracking(
+            db,
+            client_id=cid,
+            file_bytes=no_open_txt.encode("utf-8"),
+            filename="no_open_cash.pdf",
+            ocr_record={"raw_text": no_open_txt},
+            document_type="z_report",
+            document_group="z_report",
+            month="2026-07",
+            drive_file_id="drive-cash-noopen-1",
+        )
+        no_open_stmt = db.get(MoneyStatement, res_no_open["statement_id"])
+        assert no_open_stmt is not None
+        assert no_open_stmt.balance_status == "not_verified"
+        assert no_open_stmt.status == "Not verified"
+        assert no_open_stmt.cash_method == "Z Report"
+
+        # 4. Second separate cash box ("Till 2") with negative closing balance & future date
+        create_statement_from_upload(
+            db,
+            client_id=cid,
+            stmt_type="cash",
+            month="2026-06",
+            currency="EUR",
+            opening_balance="50.00",
+            closing_balance="-20.00",
+            file_bytes=b"till2-neg",
+            filename="till2.pdf",
+            cash_method="App",
+            custodian="Till 2",
+            manual_transactions=[
+                {"date": "2099-01-01", "description": "Future Cash Spend", "amount_in": "0.00", "amount_out": "70.00"},
+            ],
+            replace_existing=True,
+        )
+        db.commit()
+
+        # 5. Unlinked cash income shows "No receipt linked" & bank-matched receipt cannot be reused on cash
+        cash_only_detail = client.get(f"/api/money/admin/client/{cid}?type=cash").json()
+        income_tx = next(t for t in cash_only_detail["transactions"] if float(t["amount_in"]) > 0)
+        assert income_tx["result_label"] == "No receipt linked"
+        assert any(a["type"] == "negative_cash_balance" for a in cash_only_detail["alerts"])
+        assert any(a["type"] == "future_cash_date" for a in cash_only_detail["alerts"])
+
+        cash_expense_tx = next(t for t in cash_only_detail["transactions"] if float(t["amount_out"]) > 0)
+        reuse_resp = client.post(
+            f"/api/money/admin/transactions/{cash_expense_tx['id']}/match",
+            json={"document_id": "doc-bank-locked"},
+        )
+        assert reuse_resp.status_code == 409
+
+        # 6. Admin-only cash repair preview & backup-first apply
+        prev_resp = client.get(f"/api/money/admin/client/{cid}/cash-repair-preview").json()
+        assert prev_resp["cash_statements_scanned"] == 3
+        apply_resp = client.post(f"/api/money/admin/client/{cid}/cash-repair-apply?confirm=true").json()
+        assert apply_resp["ok"] is True
+        assert apply_resp["backup_logged"] is True
+        assert db.query(MoneyAuditLog).filter(MoneyAuditLog.client_id == cid, MoneyAuditLog.action == "cash_repair_backup").count() == 1
+
+        # 7. Filtered missing_receipts alert matches screen count & Bank totals/alerts are 100% identical
+        all_detail = client.get(f"/api/money/admin/client/{cid}").json()
+        mr_alert = next((a for a in all_detail["alerts"] if a["type"] == "missing_receipts"), None)
+        open_out = [t for t in all_detail["transactions"] if float(t["amount_out"]) > 0 and t["status"] in ("unmatched", "partial")]
+        assert mr_alert is not None
+        assert f"{len(open_out)} transaction(s) missing receipts" in mr_alert["message"]
+
+        bank_after = client.get(f"/api/money/admin/client/{cid}?type=bank").json()
+        assert (
+            bank_after["bank"],
+            bank_after["summary"],
+            len(bank_after["alerts"]),
+            len(bank_after["transactions"]),
+        ) == bank_snapshot
+    finally:
+        db.close()
+        db_dependency.close()
