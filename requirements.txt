@@ -5,6 +5,7 @@ sqlalchemy>=2.0
 psycopg2-binary
 pydantic-settings
 alembic
+pymongo>=4.6,<5
 google-api-python-client
 google-auth
 google-auth-oauthlib
