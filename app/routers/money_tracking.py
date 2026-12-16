@@ -69,6 +69,48 @@ def _safe_client_id(value: str) -> str:
     return cid
 
 
+def _accounts_with_recorded_cash_activity(
+    accounts: list[Any],
+    statements: list[Any],
+    bookkeeping_records: list[Any],
+) -> list[Any]:
+    cash_account_ids = {
+        statement.account_id
+        for statement in statements
+        if statement.type == "cash" and statement.account_id
+    }
+    cash_account_keys: set[tuple[str, str]] = set()
+    for statement in statements:
+        if statement.type == "cash" and not statement.account_id:
+            method = (statement.cash_method or "").strip().casefold()
+            custodian = (statement.custodian or "").strip().casefold()
+            if method or custodian:
+                cash_account_keys.add((method, custodian))
+
+    for record in bookkeeping_records:
+        if record.status == "draft":
+            continue
+        data = record.data or {}
+        if data.get("document_group") == "cash_entry":
+            account_id = str(data.get("money_account_id") or "").strip()
+            if account_id:
+                cash_account_ids.add(account_id)
+
+    return [
+        account
+        for account in accounts
+        if account.type != "cash"
+        or account.id in cash_account_ids
+        or (
+            (account.cash_method or "").strip().casefold()
+            or (account.custodian or "").strip().casefold()
+        ) and (
+            (account.cash_method or "").strip().casefold(),
+            (account.custodian or "").strip().casefold(),
+        ) in cash_account_keys
+    ]
+
+
 def _actor_name(staff: dict[str, Any], fallback: str = "Admin") -> str:
     """Audit entries must name the logged-in staff member, not whatever the browser sent."""
     for key in ("name", "full_name", "email", "username", "sub"):
@@ -1240,6 +1282,7 @@ def get_client_money_summary(
         tx_q = tx_q.filter(MoneyTransaction.id == "__none__")
     alerts = alert_q.order_by(MoneyAlert.created_at.desc()).all()
     needed_txs = tx_q.order_by(MoneyTransaction.date.desc()).all()
+    statements_by_id = {statement.id: statement for statement in statements}
 
     accounts = db.query(MoneyAccount).filter(MoneyAccount.client_id == scoped_client, MoneyAccount.active.is_(True)).all()
     received_account_ids = {
@@ -1276,6 +1319,9 @@ def get_client_money_summary(
         "documents_needed": [
             {
                 "transaction_id": t.id,
+                "statement_id": t.statement_id,
+                "account_id": statements_by_id[t.statement_id].account_id if t.statement_id in statements_by_id else "",
+                "iban": statements_by_id[t.statement_id].iban if t.statement_id in statements_by_id else "",
                 "date": t.date,
                 "description": t.description,
                 "amount": from_cents(t.amount_out_cents),
@@ -1326,7 +1372,9 @@ def list_admin_money_clients(
         )
         .all()
     )
+    activity_records_by_client: dict[str, list[Any]] = defaultdict(list)
     for record in activity_records:
+        activity_records_by_client[record.client_folder].append(record)
         activity = bookkeeping_activity.setdefault(
             record.client_folder,
             {"submissions_count": 0, "latest_update_at": ""},
@@ -1377,8 +1425,12 @@ def list_admin_money_clients(
 
     result: list[dict[str, Any]] = []
     for folder, company_name in sorted(folders.items()):
-        accts = accounts.get(folder, [])
         all_stmts = statements.get(folder, [])
+        accts = _accounts_with_recorded_cash_activity(
+            accounts.get(folder, []),
+            all_stmts,
+            activity_records_by_client.get(folder, []),
+        )
         stmts = [s for s in all_stmts if not month_filter or s.month == month_filter]
         txs = transactions.get(folder, [])
         excluded_stmts = [s for s in stmts if s.type == "bank" and s.iban_mismatch]
@@ -1449,14 +1501,28 @@ def get_admin_client_money_detail(
     status: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
+    all_client_stmts = (
+        db.query(MoneyStatement)
+        .filter(MoneyStatement.client_id == client_id)
+        .order_by(MoneyStatement.month.asc())
+        .all()
+    )
+    bookkeeping_records = (
+        db.query(ClientAreaRecord)
+        .filter(
+            ClientAreaRecord.client_folder == client_id,
+            ClientAreaRecord.area == "fibu",
+            ClientAreaRecord.record_type == "bookkeeping_submission",
+        )
+        .all()
+    )
     all_accounts = db.query(MoneyAccount).filter(MoneyAccount.client_id == client_id, MoneyAccount.active.is_(True)).all()
-    accounts = all_accounts
+    accounts = _accounts_with_recorded_cash_activity(all_accounts, all_client_stmts, bookkeeping_records)
     if stmt_type in {"bank", "cash"}:
         accounts = [a for a in accounts if a.type == stmt_type]
     if iban and iban != "all":
         norm_filter_iban = normalize_iban(iban)
         accounts = [a for a in accounts if normalize_iban(a.iban) == norm_filter_iban]
-    all_client_stmts = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_id).order_by(MoneyStatement.month.asc()).all()
 
     stmt_q = db.query(MoneyStatement).filter(MoneyStatement.client_id == client_id)
     if month and month != "all":

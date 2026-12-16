@@ -328,6 +328,117 @@ def test_uploaded_statement_is_persisted_and_visible_in_admin(client: TestClient
     assert admin_statement["drive_sync_status"] == "synced"
 
 
+def test_admin_cash_account_counts_only_include_accounts_with_activity(client: TestClient):
+    from app.models import MoneyAccount
+
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        client_id = "cash-activity-only"
+        db.add_all(
+            [
+                MoneyAccount(
+                    id="cash-unused",
+                    client_id=client_id,
+                    type="cash",
+                    cash_method="Unused register",
+                    custodian="Office",
+                    active=True,
+                ),
+                MoneyAccount(
+                    id="cash-statement",
+                    client_id=client_id,
+                    type="cash",
+                    cash_method="Main register",
+                    custodian="Office",
+                    active=True,
+                ),
+                MoneyAccount(
+                    id="cash-entry",
+                    client_id=client_id,
+                    type="cash",
+                    cash_method="Client app cash book",
+                    custodian="Client app",
+                    active=True,
+                ),
+                MoneyAccount(
+                    id="bank-unused",
+                    client_id=client_id,
+                    type="bank",
+                    iban="DE89370400440532013000",
+                    active=True,
+                ),
+                MoneyStatement(
+                    id="cash-activity-statement",
+                    client_id=client_id,
+                    account_id="cash-statement",
+                    type="cash",
+                    month="2026-12",
+                    currency="EUR",
+                ),
+                ClientAreaRecord(
+                    client_folder=client_id,
+                    area="fibu",
+                    record_type="bookkeeping_submission",
+                    status="submitted",
+                    data={
+                        "document_group": "cash_entry",
+                        "money_account_id": "cash-entry",
+                    },
+                ),
+                MoneyAccount(
+                    id="cash-idle-one",
+                    client_id="cash-idle-only",
+                    type="cash",
+                    cash_method="Unused register 1",
+                    active=True,
+                ),
+                MoneyAccount(
+                    id="cash-idle-two",
+                    client_id="cash-idle-only",
+                    type="cash",
+                    cash_method="Unused register 2",
+                    active=True,
+                ),
+                ClientAreaRecord(
+                    client_folder="cash-idle-only",
+                    area="fibu",
+                    record_type="bank_account",
+                    status="submitted",
+                    data={},
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+        db_dependency.close()
+
+    summary = next(
+        row
+        for row in client.get("/api/money/admin/clients").json()["clients"]
+        if row["client_id"] == client_id
+    )
+    assert summary["cash_accounts_count"] == 2
+    assert summary["bank_accounts_count"] == 1
+    idle_summary = next(
+        row
+        for row in client.get("/api/money/admin/clients").json()["clients"]
+        if row["client_id"] == "cash-idle-only"
+    )
+    assert idle_summary["cash_accounts_count"] == 0
+    assert idle_summary["accounts_count"] == 0
+    idle_detail = client.get("/api/money/admin/client/cash-idle-only").json()
+    assert idle_detail["accounts"] == []
+
+    detail = client.get(f"/api/money/admin/client/{client_id}").json()
+    assert {account["id"] for account in detail["accounts"]} == {
+        "cash-statement",
+        "cash-entry",
+        "bank-unused",
+    }
+
+
 def test_balance_mismatch_500_detected(client: TestClient):
     csv_bytes = (
         b"Date,Description,In,Out\n"
@@ -545,6 +656,10 @@ def test_iban_mismatch_statement_remains_visible_but_is_excluded_from_account_to
         "/api/money/client/summary?client_id=client_a&month=2026-08"
     ).json()
     assert [item["transaction_id"] for item in client_summary["documents_needed"]] == ["tx-matched"]
+    needed_document = client_summary["documents_needed"][0]
+    assert needed_document["statement_id"] == "stmt-matched"
+    assert needed_document["account_id"] == "account-a"
+    assert needed_document["iban"] == "DE89370400440532013000"
 
     receipt_request = client.post(
         f"/api/money/admin/alerts/{missing_receipts['id']}/request-document",

@@ -198,6 +198,58 @@ class ClientAreaRouteTests(unittest.TestCase):
         self.assertEqual(paid.status_code, 200)
         self.assertTrue(paid.json()["data"]["client_paid_marked"])
 
+    def test_client_can_answer_one_item_in_a_bookkeeping_action_request(self):
+        record = ClientAreaRecord(
+            id=uuid.uuid4(),
+            client_folder=self.client_account.client_folder,
+            area="fibu",
+            record_type="action_request",
+            status="needs_information",
+            data={
+                "items": [
+                    {"transaction_id": "tx-1", "resolved": False},
+                    {"transaction_id": "tx-2", "resolved": False},
+                ],
+            },
+        )
+        self.db.add(record)
+        self.db.commit()
+
+        response = self.http.post(
+            f"/api/client/areas/fibu/records/{record.id}/action-reply",
+            headers={"Authorization": f"Bearer {self.token}"},
+            json={"transaction_id": "tx-1", "answer": "receipt_will_follow"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "needs_information")
+        items = response.json()["data"]["items"]
+        self.assertEqual(items[0]["client_response"]["answer"], "receipt_will_follow")
+        self.assertFalse(items[1].get("client_response"))
+
+        app.dependency_overrides[require_staff] = lambda: {"role": "staff", "username": "reviewer"}
+        staff_records = self.http.get(
+            f"/api/client/areas/staff/fibu/records?client_folder={self.client_account.client_folder}",
+        ).json()["records"]
+        visible_record = next(item for item in staff_records if item["id"] == str(record.id))
+        self.assertEqual(
+            visible_record["data"]["items"][0]["client_response"]["answer"],
+            "receipt_will_follow",
+        )
+
+        other_client_response = self.http.post(
+            f"/api/client/areas/fibu/records/{record.id}/action-reply",
+            headers={"Authorization": f"Bearer {self.other_token}"},
+            json={"transaction_id": "tx-2", "answer": "no_receipt_available"},
+        )
+        self.assertEqual(other_client_response.status_code, 404)
+
+        invalid_comment = self.http.post(
+            f"/api/client/areas/fibu/records/{record.id}/action-reply",
+            headers={"Authorization": f"Bearer {self.token}"},
+            json={"transaction_id": "tx-2", "answer": "comment", "comment": "   "},
+        )
+        self.assertEqual(invalid_comment.status_code, 422)
+
     def test_only_staff_can_set_letter_workflow_state(self):
         created = self.http.post(
             "/api/client/areas/post/records",

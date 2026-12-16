@@ -52,6 +52,15 @@ class ClientAreaReply(BaseModel):
     file_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
+class ClientAreaActionReply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_id: str | None = Field(default=None, min_length=1, max_length=64)
+    statement_id: str | None = Field(default=None, min_length=1, max_length=64)
+    answer: Literal["receipt_will_follow", "no_receipt_available", "comment"]
+    comment: str | None = Field(default=None, max_length=4000)
+
+
 class ClientAreaStaffUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -194,7 +203,9 @@ def list_client_area_records_for_staff(
     if client_folder:
         query = query.filter(ClientAreaRecord.client_folder == client_folder)
     if area == "fibu":
-        query = query.filter(ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission")))
+        query = query.filter(
+            ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission", "action_request"))
+        )
     records = query.order_by(ClientAreaRecord.updated_at.desc(), ClientAreaRecord.created_at.desc()).limit(limit).all()
     if area in {"stamm", "post", "vert"}:
         client_accounts = db.query(ClientAccount).order_by(ClientAccount.company_name).all()
@@ -255,7 +266,7 @@ def list_client_area_records_for_staff(
     results = []
     for record in records:
         data = record.data or {}
-        visible_data = dict(data) if area in {"lohn", "vert", "stamm", "post"} else {
+        visible_data = dict(data) if area in {"lohn", "vert", "stamm", "post"} or record.record_type == "action_request" else {
             key: data[key] for key in allowed_data_keys if key in data
         }
         file_id = str(data.get("file_id") or "")
@@ -691,6 +702,62 @@ def reply_to_client_area_query(
     db.commit()
     db.refresh(record)
     _publish_area_change(record, "reply")
+    return _serialize(record)
+
+
+@router.post("/{area}/records/{record_id}/action-reply")
+def reply_to_client_area_action_request(
+    area: str,
+    record_id: str,
+    request: ClientAreaActionReply,
+    client: ClientAccount = Depends(require_current_client),
+    db: Session = Depends(get_db),
+):
+    _validate_area(area)
+    if area != "fibu":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Action request not found.")
+    if bool(request.transaction_id) == bool(request.statement_id):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Provide exactly one transaction_id or statement_id.",
+        )
+    if request.answer == "comment" and not (request.comment or "").strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A comment is required.")
+
+    record = _get_scoped_record(db, client, area, record_id)
+    if record.record_type != "action_request" or record.status != "needs_information":
+        raise HTTPException(status.HTTP_409_CONFLICT, "This action request is no longer open.")
+
+    data = dict(record.data or {})
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        raise HTTPException(status.HTTP_409_CONFLICT, "This action request has no items.")
+    matches = [
+        item
+        for item in raw_items
+        if isinstance(item, dict)
+        and (
+            (request.transaction_id and str(item.get("transaction_id") or "") == request.transaction_id)
+            or (request.statement_id and str(item.get("statement_id") or "") == request.statement_id)
+        )
+    ]
+    if len(matches) != 1:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Action request item not found.")
+    if matches[0].get("resolved"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "This action request item is already resolved.")
+
+    matches[0]["client_response"] = {
+        "answer": request.answer,
+        "comment": (request.comment or "").strip(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    data["items"] = raw_items
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _validate_record_data(data)
+    record.data = data
+    db.commit()
+    db.refresh(record)
+    _publish_area_change(record, "action_reply")
     return _serialize(record)
 
 
