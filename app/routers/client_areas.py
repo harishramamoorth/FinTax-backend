@@ -17,6 +17,8 @@ from app.models import (
     ClientAreaRecord,
     DriveFile,
     MoneyAccount,
+    MoneyAlert,
+    MoneyMatch,
     MoneyDocument,
     MoneyStatement,
     MoneyTransaction,
@@ -93,6 +95,83 @@ def _validate_record_data(data: dict[str, Any]) -> None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Record data must be valid JSON.") from error
     if size > MAX_RECORD_DATA_BYTES:
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Record data exceeds the 64 KB limit.")
+
+
+def _validate_cash_statement_import(data: dict[str, Any]) -> dict[str, Any] | None:
+    if data.get("import_status") != "complete":
+        return None
+
+    month = str(data.get("period") or "")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement imports need a valid YYYY-MM period.")
+    if str(data.get("currency") or "EUR").upper() != "EUR":
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement imports must be in EUR.")
+    if not str(data.get("source_file_id") or data.get("file_id") or "").strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement imports need a source file.")
+    if data.get("opening_balance") is None or data.get("closing_balance") is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement opening and closing balances are required.")
+
+    try:
+        opening_cents = to_cents(data.get("opening_balance"))
+        closing_cents = to_cents(data.get("closing_balance"))
+    except (InvalidOperation, TypeError, ValueError) as error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement balances must be valid amounts.") from error
+
+    raw_transactions = data.get("transactions")
+    if not isinstance(raw_transactions, list) or not raw_transactions or len(raw_transactions) > 500:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statements need between 1 and 500 transactions.")
+
+    transactions: list[dict[str, Any]] = []
+    total_in_cents = 0
+    total_out_cents = 0
+    for item in raw_transactions:
+        if not isinstance(item, dict):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transactions must be objects.")
+        date = str(item.get("date") or "")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transaction dates must use YYYY-MM-DD.")
+        try:
+            parsed_date = datetime.strptime(date, "%Y-%m-%d")
+        except ValueError as error:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transaction dates must use YYYY-MM-DD.") from error
+        if parsed_date.strftime("%Y-%m") != month:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transaction dates must match the statement month.")
+        direction = str(item.get("direction") or "").lower()
+        if direction not in {"income", "expense"}:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transaction direction must be income or expense.")
+        description = str(item.get("description") or "").strip()[:500]
+        if not description:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transactions need a description.")
+        try:
+            amount_cents = to_cents(item.get("amount"))
+        except (InvalidOperation, TypeError, ValueError) as error:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transaction amounts must be valid.") from error
+        if amount_cents <= 0:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cash statement transaction amounts must be positive.")
+        if direction == "income":
+            total_in_cents += amount_cents
+        else:
+            total_out_cents += amount_cents
+        transactions.append({
+            "date": date,
+            "description": description,
+            "direction": direction,
+            "amount_cents": amount_cents,
+        })
+
+    if abs(opening_cents + total_in_cents - total_out_cents - closing_cents) > 1:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "Cash statement transactions do not reconcile with the opening and closing balances.",
+        )
+    return {
+        "month": month,
+        "opening_balance_cents": opening_cents,
+        "closing_balance_cents": closing_cents,
+        "total_in_cents": total_in_cents,
+        "total_out_cents": total_out_cents,
+        "transactions": transactions,
+    }
 
 
 def _validate_owned_files(db: Session, client: ClientAccount, file_ids: list[str]) -> None:
@@ -262,6 +341,8 @@ def list_client_area_records_for_staff(
         "money_account_id",
         "notes",
         "period",
+        "source_document_group",
+        "superseded_by_cash_statement_id",
     }
     results = []
     for record in records:
@@ -317,6 +398,38 @@ def create_client_area_record(
         _validate_owned_files(db, client, file_ids)
     _validate_record_data(request.data)
     record_data = dict(request.data)
+    document_group = str(record_data.get("document_group") or "")
+    is_ocr_cash_statement = (
+        area == "fibu"
+        and record_type == "bookkeeping_submission"
+        and document_group == "cash_statement"
+        and str(record_data.get("import_status") or "") in {"complete", "needs_review"}
+    )
+    cash_statement_import = (
+        _validate_cash_statement_import(record_data)
+        if is_ocr_cash_statement and str(record_data.get("import_status")) == "complete"
+        else None
+    )
+    if cash_statement_import:
+        source_file_id = str(record_data.get("source_file_id") or record_data.get("file_id") or "").strip()
+        _get_owned_file(db, client, source_file_id)
+        existing_import = (
+            db.query(ClientAreaRecord)
+            .filter(
+                ClientAreaRecord.client_folder == client.client_folder,
+                ClientAreaRecord.area == "fibu",
+                ClientAreaRecord.record_type == "bookkeeping_submission",
+            )
+            .all()
+        )
+        for existing in existing_import:
+            existing_data = existing.data or {}
+            if (
+                existing_data.get("document_group") == "cash_statement"
+                and existing_data.get("import_status") == "complete"
+                and str(existing_data.get("source_file_id") or existing_data.get("file_id") or "") == source_file_id
+            ):
+                return _serialize(existing)
     if area == "fibu" and record_type == "bank_account":
         iban = normalize_iban(str(record_data.get("iban") or ""))
         country = str(record_data.get("country") or iban[:2]).upper()
@@ -367,7 +480,6 @@ def create_client_area_record(
     cash_entry_direction = ""
     cash_entry_month = ""
     cash_account: MoneyAccount | None = None
-    document_group = str(record_data.get("document_group") or "")
     if area == "fibu" and record_type == "bookkeeping_submission" and document_group == "cash_entry":
         cash_entry_month = str(record_data.get("period") or "")
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", cash_entry_month):
@@ -457,7 +569,11 @@ def create_client_area_record(
             if already_ingested_stmt is not None and document_group == "z_report" and already_ingested_stmt.type == "cash":
                 already_ingested_stmt.cash_method = "Z Report"
                 db.commit()
-            if not already_ingested and (matched_ocr is not None or document_group not in {"bank_statement", "cash_statement"}):
+            if (
+                not is_ocr_cash_statement
+                and not already_ingested
+                and (matched_ocr is not None or document_group not in {"bank_statement", "cash_statement"})
+            ):
                 ingest_res = ingest_bookkeeping_upload_to_money_tracking(
                     db,
                     client_id=client.client_folder,
@@ -539,13 +655,197 @@ def create_client_area_record(
         transactions = db.query(MoneyTransaction).filter(MoneyTransaction.statement_id == statement.id).all()
         statement.total_in_cents = sum(item.amount_in_cents for item in transactions)
         statement.total_out_cents = sum(item.amount_out_cents for item in transactions)
-        statement.closing_balance_cents = statement.total_in_cents - statement.total_out_cents
+        statement.closing_balance_cents = (
+            statement.opening_balance_cents + statement.total_in_cents - statement.total_out_cents
+        )
+
+    if cash_statement_import:
+        db.flush()
+        source_file_id = str(record_data.get("source_file_id") or record_data.get("file_id") or "").strip()
+        source_file = _get_owned_file(db, client, source_file_id)
+        statement_month = cash_statement_import["month"]
+        cash_account = (
+            db.query(MoneyAccount)
+            .filter(
+                MoneyAccount.client_id == client.client_folder,
+                MoneyAccount.type == "cash",
+                MoneyAccount.cash_method == "Client app cash book",
+                MoneyAccount.custodian == "Client app",
+                MoneyAccount.active.is_(True),
+            )
+            .first()
+        )
+        if cash_account is None:
+            cash_account = MoneyAccount(
+                client_id=client.client_folder,
+                type="cash",
+                cash_method="Client app cash book",
+                custodian="Client app",
+                currency="EUR",
+            )
+            db.add(cash_account)
+            db.flush()
+
+        statement = (
+            db.query(MoneyStatement)
+            .filter(
+                MoneyStatement.client_id == client.client_folder,
+                MoneyStatement.account_id == cash_account.id,
+                MoneyStatement.month == statement_month,
+                MoneyStatement.type == "cash",
+            )
+            .first()
+        )
+        if statement is None:
+            statement = MoneyStatement(
+                client_id=client.client_folder,
+                account_id=cash_account.id,
+                type="cash",
+                cash_method="Client app cash book",
+                custodian="Client app",
+                country="",
+                currency="EUR",
+                month=statement_month,
+                opening_balance_cents=cash_statement_import["opening_balance_cents"],
+                closing_balance_cents=cash_statement_import["closing_balance_cents"],
+                total_in_cents=0,
+                total_out_cents=0,
+                balance_status="matched",
+                balance_diff_cents=0,
+                source="ocr",
+                filename=source_file.filename,
+                drive_file_id=source_file_id,
+                file_url=f"/api/files/{source_file_id}/content",
+                status="Received",
+            )
+            db.add(statement)
+            db.flush()
+
+        source_file_ids = {
+            source_file_id,
+            str(source_file.drive_file_id or "").strip(),
+        } - {""}
+        stale_documents = [
+            document
+            for document in db.query(MoneyDocument)
+            .filter(MoneyDocument.client_id == client.client_folder)
+            .all()
+            if document.drive_file_id in source_file_ids
+        ]
+        for document in stale_documents:
+            db.query(MoneyMatch).filter(MoneyMatch.document_id == document.id).delete(
+                synchronize_session=False
+            )
+            db.delete(document)
+
+        legacy_records = (
+            db.query(ClientAreaRecord)
+            .filter(
+                ClientAreaRecord.client_folder == client.client_folder,
+                ClientAreaRecord.area == "fibu",
+                ClientAreaRecord.record_type == "bookkeeping_submission",
+            )
+            .all()
+        )
+        for legacy_record in legacy_records:
+            legacy_data = dict(legacy_record.data or {})
+            legacy_group = str(legacy_data.get("document_group") or "")
+            same_file = str(legacy_data.get("source_file_id") or legacy_data.get("file_id") or "") == source_file_id
+            is_legacy_ocr_entry = legacy_group == "cash_entry" and legacy_data.get("source_type") == "receipt_ocr"
+            is_source_receipt = legacy_group == "cash_receipt" and same_file
+            if not same_file or not (is_legacy_ocr_entry or is_source_receipt):
+                continue
+            if legacy_data.get("superseded_by_cash_statement_id"):
+                continue
+            legacy_data["superseded_by_cash_statement_id"] = str(record.id)
+            legacy_record.data = legacy_data
+            if is_legacy_ocr_entry:
+                linked_transactions = (
+                    db.query(MoneyTransaction)
+                    .filter(
+                        MoneyTransaction.client_id == client.client_folder,
+                        MoneyTransaction.note == f"Client cash entry {legacy_record.id}",
+                    )
+                    .all()
+                )
+                for transaction in linked_transactions:
+                    db.query(MoneyMatch).filter(MoneyMatch.transaction_id == transaction.id).delete(
+                        synchronize_session=False
+                    )
+                    db.query(MoneyAlert).filter(MoneyAlert.transaction_id == transaction.id).delete(
+                        synchronize_session=False
+                    )
+                    db.delete(transaction)
+        db.flush()
+
+        def transaction_key(date: str, amount_in: int, amount_out: int) -> tuple[str, int, int]:
+            return date, amount_in, amount_out
+
+        existing_transactions = (
+            db.query(MoneyTransaction)
+            .filter(MoneyTransaction.statement_id == statement.id)
+            .all()
+        )
+        existing_keys: dict[tuple[str, int, int], int] = {}
+        for transaction in existing_transactions:
+            key = transaction_key(
+                transaction.date,
+                transaction.amount_in_cents,
+                transaction.amount_out_cents,
+            )
+            existing_keys[key] = existing_keys.get(key, 0) + 1
+        for transaction in cash_statement_import["transactions"]:
+            amount_in = transaction["amount_cents"] if transaction["direction"] == "income" else 0
+            amount_out = transaction["amount_cents"] if transaction["direction"] == "expense" else 0
+            key = transaction_key(transaction["date"], amount_in, amount_out)
+            duplicate_count = existing_keys.get(key, 0)
+            if duplicate_count:
+                existing_keys[key] = duplicate_count - 1
+                continue
+            db.add(
+                MoneyTransaction(
+                    statement_id=statement.id,
+                    client_id=client.client_folder,
+                    date=transaction["date"],
+                    description=transaction["description"],
+                    amount_in_cents=amount_in,
+                    amount_out_cents=amount_out,
+                    currency="EUR",
+                    note=f"Client cash statement {record.id}",
+                )
+            )
+        statement.opening_balance_cents = cash_statement_import["opening_balance_cents"]
+        statement.cash_method = "Client app cash book"
+        statement.custodian = "Client app"
+        statement.currency = "EUR"
+        statement.month = statement_month
+        statement.filename = source_file.filename
+        statement.drive_file_id = source_file_id
+        statement.file_url = f"/api/files/{source_file_id}/content"
+        statement.source = "ocr"
+        statement.status = "Received"
+        statement.balance_status = "matched"
+        statement.balance_diff_cents = 0
+        db.flush()
+        statement_transactions = (
+            db.query(MoneyTransaction)
+            .filter(MoneyTransaction.statement_id == statement.id)
+            .all()
+        )
+        statement.total_in_cents = sum(item.amount_in_cents for item in statement_transactions)
+        statement.total_out_cents = sum(item.amount_out_cents for item in statement_transactions)
+        statement.closing_balance_cents = (
+            statement.opening_balance_cents + statement.total_in_cents - statement.total_out_cents
+        )
+
     db.commit()
     db.refresh(record)
     if money_document is not None:
         run_reconciliation_checks(db, client.client_folder, month=money_document.month or None)
     if cash_entry_cents is not None:
         run_reconciliation_checks(db, client.client_folder, month=cash_entry_month)
+    if cash_statement_import:
+        run_reconciliation_checks(db, client.client_folder, month=cash_statement_import["month"])
     _publish_area_change(record, "create")
     return _serialize(record)
 

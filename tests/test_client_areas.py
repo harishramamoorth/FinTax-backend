@@ -11,7 +11,15 @@ from sqlalchemy.pool import StaticPool
 from app.auth import create_client_token
 from app.config import settings
 from app.database import Base, get_db
-from app.models import ClientAccount, ClientAreaRecord, DriveFile, MoneyAccount, MoneyDocument, MoneyTransaction
+from app.models import (
+    ClientAccount,
+    ClientAreaRecord,
+    DriveFile,
+    MoneyAccount,
+    MoneyDocument,
+    MoneyStatement,
+    MoneyTransaction,
+)
 from app.routers.pipeline import require_staff
 from main import app
 
@@ -496,6 +504,184 @@ class ClientAreaRouteTests(unittest.TestCase):
         self.assertEqual(bank_data["money_account_id"], money_account.id)
         self.assertEqual(response.json()["client_folder"], self.client_account.client_folder)
         self.assertEqual(self.http.get("/api/files/missing-file/staff-content").status_code, 404)
+
+    def test_cash_statement_ocr_corrects_receipt_misclassification_and_is_idempotent(self):
+        file_id = uuid.uuid4()
+        self.db.add(
+            DriveFile(
+                id=file_id,
+                client_folder=self.client_account.client_folder,
+                category="Accounting",
+                year=2026,
+                month=12,
+                is_csv=False,
+                filename="sample_3_cash_statement_2026_12.pdf",
+                mime_type="application/pdf",
+                size_bytes=100,
+                drive_file_id=f"local_{file_id}",
+                drive_folder_id="accounting-folder",
+            )
+        )
+        receipt_record = ClientAreaRecord(
+            client_folder=self.client_account.client_folder,
+            area="fibu",
+            record_type="bookkeeping_submission",
+            status="submitted",
+            data={
+                "document_group": "cash_receipt",
+                "period": "2026-12",
+                "file_id": str(file_id),
+                "file_name": "sample_3_cash_statement_2026_12.pdf",
+            },
+        )
+        self.db.add(receipt_record)
+        self.db.add(
+            MoneyDocument(
+                client_id=self.client_account.client_folder,
+                drive_file_id=str(file_id),
+                filename="sample_3_cash_statement_2026_12.pdf",
+                document_type="cash_receipt",
+                vendor="Cash statement",
+                date="2026-12-18",
+                amount_cents=88650,
+                currency="EUR",
+                month="2026-12",
+            )
+        )
+        self.db.commit()
+        headers = {"Authorization": f"Bearer {self.token}"}
+        legacy = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bookkeeping_submission",
+                "status": "submitted",
+                "data": {
+                    "document_group": "cash_entry",
+                    "period": "2026-12",
+                    "amount": 886.50,
+                    "direction": "expense",
+                    "description": "Cash statement",
+                    "date": "2026-12-18",
+                    "source_type": "receipt_ocr",
+                    "source_file_id": str(file_id),
+                    "source_file_name": "sample_3_cash_statement_2026_12.pdf",
+                },
+            },
+        )
+        self.assertEqual(legacy.status_code, 201, legacy.text)
+
+        statement_data = {
+            "document_group": "cash_statement",
+            "period": "2026-12",
+            "file_id": str(file_id),
+            "file_name": "sample_3_cash_statement_2026_12.pdf",
+            "source_file_id": str(file_id),
+            "source_file_name": "sample_3_cash_statement_2026_12.pdf",
+            "source_document_group": "cash_receipt",
+            "import_status": "complete",
+            "opening_balance": 500.00,
+            "closing_balance": 886.50,
+            "total_in": 450.00,
+            "total_out": 63.50,
+            "transactions": [
+                {"date": "2026-12-05", "description": "Daily Shop Cash Sales", "direction": "income", "amount": 450.00},
+                {"date": "2026-12-12", "description": "Office Coffee & Supplies REWE", "direction": "expense", "amount": 45.50},
+                {"date": "2026-12-18", "description": "Courier Postage DHL", "direction": "expense", "amount": 18.00},
+            ],
+        }
+        invalid_import = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bookkeeping_submission",
+                "status": "submitted",
+                "data": {**statement_data, "closing_balance": 900.00},
+            },
+        )
+        self.assertEqual(invalid_import.status_code, 422)
+        self.assertEqual(self.db.query(MoneyTransaction).filter_by(client_id=self.client_account.client_folder).count(), 1)
+
+        imported = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bookkeeping_submission",
+                "status": "submitted",
+                "data": statement_data,
+            },
+        )
+        self.assertEqual(imported.status_code, 201, imported.text)
+
+        statement = self.db.query(MoneyStatement).filter_by(
+            client_id=self.client_account.client_folder,
+            month="2026-12",
+        ).one()
+        self.assertEqual(statement.opening_balance_cents, 50000)
+        self.assertEqual(statement.total_in_cents, 45000)
+        self.assertEqual(statement.total_out_cents, 6350)
+        self.assertEqual(statement.closing_balance_cents, 88650)
+        transactions = self.db.query(MoneyTransaction).filter_by(statement_id=statement.id).all()
+        self.assertEqual(len(transactions), 3)
+        self.assertEqual(
+            self.db.query(MoneyDocument).filter_by(
+                client_id=self.client_account.client_folder,
+                drive_file_id=str(file_id),
+            ).count(),
+            0,
+        )
+        legacy_record = self.db.get(ClientAreaRecord, uuid.UUID(legacy.json()["id"]))
+        self.db.refresh(legacy_record)
+        self.assertEqual(legacy_record.data["superseded_by_cash_statement_id"], imported.json()["id"])
+
+        repeated_import = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bookkeeping_submission",
+                "status": "submitted",
+                "data": statement_data,
+            },
+        )
+        self.assertEqual(repeated_import.status_code, 201, repeated_import.text)
+        self.assertEqual(repeated_import.json()["id"], imported.json()["id"])
+        self.assertEqual(
+            self.db.query(MoneyTransaction).filter_by(statement_id=statement.id).count(),
+            3,
+        )
+
+        later_entry = self.http.post(
+            "/api/client/areas/fibu/records",
+            headers=headers,
+            json={
+                "record_type": "bookkeeping_submission",
+                "status": "submitted",
+                "data": {
+                    "document_group": "cash_entry",
+                    "period": "2026-12",
+                    "amount": 10.00,
+                    "direction": "expense",
+                    "description": "Later cash expense",
+                    "date": "2026-12-20",
+                },
+            },
+        )
+        self.assertEqual(later_entry.status_code, 201, later_entry.text)
+        self.db.refresh(statement)
+        self.assertEqual(statement.total_out_cents, 7350)
+        self.assertEqual(statement.closing_balance_cents, 87650)
+
+        app.dependency_overrides[require_staff] = lambda: {"role": "staff", "username": "reviewer"}
+        staff_records = self.http.get(
+            f"/api/client/areas/staff/fibu/records?client_folder={self.client_account.client_folder}"
+        )
+        self.assertEqual(staff_records.status_code, 200, staff_records.text)
+        old_record = next(item for item in staff_records.json()["records"] if item["id"] == legacy.json()["id"])
+        self.assertEqual(old_record["data"]["superseded_by_cash_statement_id"], imported.json()["id"])
+        old_receipt = next(item for item in staff_records.json()["records"] if item["id"] == str(receipt_record.id))
+        self.assertEqual(old_receipt["data"]["superseded_by_cash_statement_id"], imported.json()["id"])
+        imported_record = next(item for item in staff_records.json()["records"] if item["id"] == imported.json()["id"])
+        self.assertEqual(imported_record["data"]["source_document_group"], "cash_receipt")
 
     def test_staff_delete_removes_portal_record_without_deleting_drive_file(self):
         file_id = uuid.uuid4()
