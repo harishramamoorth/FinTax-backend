@@ -1948,6 +1948,17 @@ def test_strict_statement_classification_mutual_exclusivity_and_iban_mismatch_gu
         db_dependency.close()
 
 
+def test_counterparty_and_pdf_text_cleanup_preserve_readable_export_values():
+    from app.routers.money_tracking import _sanitize_export_text
+    from app.services.money_tracking_service import _extract_counterparty
+
+    assert _extract_counterparty(
+        "EURO-UEBERWEISUNG PN:801 Ryan Ghomi SecureGo plus IBAN: DE75500700240135612000 BIC: DEUTDE"
+    ) == "Ryan Ghomi"
+    assert _extract_counterparty("UEBERWEISUNG PN:801 QA24 GmbH Übertrag Kasse") == "QA24 GmbH"
+    assert _sanitize_export_text("Müller GmbH ───── Bürobedarf") == "Müller GmbH Bürobedarf"
+
+
 def test_reconciliation_pdf_report_filters_provisional_versions_and_totals(client: TestClient):
     from app.models import ClientAreaRecord, MoneyDocument
     from app.services.money_tracking_service import create_statement_from_upload
@@ -1971,7 +1982,7 @@ def test_reconciliation_pdf_report_filters_provisional_versions_and_totals(clien
             manual_transactions=[
                 {
                     "date": "2026-06-10",
-                    "description": "Müller GmbH --- ???? Bürobedarf",
+                    "description": "Müller GmbH ───── Bürobedarf",
                     "counterparty": "Müller GmbH",
                     "amount_in": "0.00",
                     "amount_out": "150.00",
@@ -2028,6 +2039,8 @@ def test_reconciliation_pdf_report_filters_provisional_versions_and_totals(clien
         assert b"PROVISIONAL" in body_1
         assert b"DE69501900006000434602" in body_1
         assert b"150.00" in body_1
+        assert "Müller GmbH".encode("cp1252") in body_1
+        assert "Bürobedarf".encode("cp1252") in body_1
         assert b"May Vendor" not in body_1  # Month filter respected
         assert b"????" not in body_1
         assert b"---" not in body_1

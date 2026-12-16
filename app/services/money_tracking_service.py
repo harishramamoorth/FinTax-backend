@@ -189,8 +189,7 @@ def _extract_counterparty(desc: str) -> str:
     if not cleaned:
         return ""
     cleaned = re.split(r"\b(?:DATUM|20\d{2}-\d{2}-\d{2}T|Debitk\.|REF\s+ZAHLBELEG)\b", cleaned, maxsplit=1)[0]
-    cleaned = cleaned.split("//")[0].strip(" -/|,")
-    return cleaned[:120]
+    return clean_counterparty_label(cleaned.split("//")[0].strip(" -/|,"), cleaned)
 
 
 def _extract_transactions_from_csv(file_bytes: bytes, fallback_month: str = "") -> tuple[list[dict[str, Any]], str]:
@@ -759,7 +758,15 @@ def clean_counterparty_label(description: str, counterparty: str = "") -> str:
     stripped = _SEPA_PREFIX_RE.sub("", raw).strip()
     if not stripped and description:
         stripped = _SEPA_PREFIX_RE.sub("", description.strip()).strip()
-    return (re.split(r"\s{2,}|\s·\s|\s\|\s", stripped)[0] or stripped or "Transaction")[:120]
+    stripped = re.split(
+        r"\s+(?:SECUREGO(?:\s+PLUS)?|IBAN\s*:|BIC\s*:|KONTO\s*:|AZ\s*:|EREF\s*:|MREF\s*:|"
+        r"CRED\s*:|FGNR\b|FIN-NR\.?|RECHNUNGSNUMMER\s*:|RECHNUNGSKONTO\b|REF\s+\d|ÜBERTRAG\b)",
+        stripped,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    label = re.split(r"\s{2,}|\s·\s|\s\|\s", stripped)[0].strip(" -/|,")
+    return (label or stripped or "Transaction")[:120]
 
 
 def create_or_merge_action_request(

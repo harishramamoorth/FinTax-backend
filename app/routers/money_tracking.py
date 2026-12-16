@@ -42,6 +42,7 @@ from app.models import (
 from app.services.money_tracking_service import (
     compute_client_health,
     compute_file_hash,
+    clean_counterparty_label,
     create_statement_from_upload,
     extract_transactions_from_file,
     find_duplicate_statement,
@@ -220,9 +221,10 @@ def _num(value: Any) -> Any:
 
 def _sanitize_export_text(value: Any) -> str:
     cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f\ufffd]+", " ", str(value or ""))
-    # Remove OCR placeholder question-mark runs ("????") and separator lines ("---", "===", "___")
+    # Remove OCR placeholders and decorative separators not supported by the PDF's WinAnsi font.
     cleaned = re.sub(r"\?{2,}", " ", cleaned)
     cleaned = re.sub(r"[-_=*~|]{3,}", " ", cleaned)
+    cleaned = re.sub(r"[\u2500-\u259f]+", " ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -602,7 +604,9 @@ def _build_structured_reconciliation_pdf(
     _section_title(f"4. All Transactions ({len(all_tx)})")
     all_tx_rows = []
     for t in all_tx:
-        payee = _sanitize_export_text(t.get("counterparty") or "")
+        payee = _sanitize_export_text(
+            clean_counterparty_label(t.get("description") or "", t.get("counterparty") or "")
+        )
         ref_clean = _dedup_reference_text(payee, t.get("description") or "")
         amt_str = f"+{t.get('amount_in', '0.00')}" if float(t.get("amount_in") or 0) > 0 else f"-{t.get('amount_out', '0.00')}"
         linked = t.get("linked_documents") or []
@@ -634,7 +638,9 @@ def _build_structured_reconciliation_pdf(
     _section_title(f"5. Missing Receipt List ({len(open_tx)})")
     tx_rows = []
     for t in open_tx:
-        payee = _sanitize_export_text(t.get("counterparty") or "") or "—"
+        payee = _sanitize_export_text(
+            clean_counterparty_label(t.get("description") or "", t.get("counterparty") or "")
+        ) or "—"
         short_ref = _dedup_reference_text(payee, t.get("description") or "")[:65]
         what = (
             "Upload remaining partial receipt"
@@ -3259,7 +3265,7 @@ def export_client_money_xlsx(
         ["Date", "Counterparty", "Description", "Amount In", "Amount Out", "Matched", "Difference",
          "Status", "Result", "Explanation / Note", "Currency"],
         [
-            [t["date"], t["counterparty"], t["description"], _num(t["amount_in"]), _num(t["amount_out"]),
+            [t["date"], clean_counterparty_label(t["description"], t["counterparty"]), t["description"], _num(t["amount_in"]), _num(t["amount_out"]),
              _num(t["matched_amount"]), _num(t["difference"]), t["status"], t.get("result_label", t["status"]),
              t["note"], t["currency"]]
             for t in detail["transactions"]
@@ -3287,7 +3293,7 @@ def export_client_money_xlsx(
         wb.create_sheet("Missing List"),
         ["Date", "Counterparty", "Description", "Amount Out", "Unexplained Diff", "Result", "Currency"],
         [
-            [t["date"], t["counterparty"], t["description"], _num(t["amount_out"]),
+            [t["date"], clean_counterparty_label(t["description"], t["counterparty"]), t["description"], _num(t["amount_out"]),
              _num(t["difference"]), t.get("result_label", t["status"]), t["currency"]]
             for t in open_tx
         ],
