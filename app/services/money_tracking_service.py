@@ -46,7 +46,11 @@ IBAN_COUNTRY_LENGTHS: dict[str, int] = {
 
 _CASH_WITHDRAWAL_KEYWORDS = (
     "bargeldauszahlung",
+    "bar-auszahlung",
+    "bar auszahlung",
     "barabhebung",
+    "auszahlung girocard",
+    "girocard auszahlung",
     "cash withdrawal",
     "atm withdrawal",
     "atm cash",
@@ -576,6 +580,9 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
     if not text.strip():
         return [], file_iban
 
+    # Many German statements omit the year on transaction rows. Prefer the
+    # statement's own closing date over the UI's current-month fallback.
+    fallback_month = extract_statement_metadata(text, fallback_month=fallback_month)["month"]
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     txs: list[dict[str, Any]] = []
     # Support two-date Volksbank/Sparkasse rows (e.g. "03.08. 03.08. ..." or "03.08.2026 03.08.2026 ...") as well as single-date rows
@@ -630,7 +637,8 @@ def _extract_transactions_from_text(text: str, fallback_month: str = "") -> tupl
         tdm = two_date_re.match(line)
         if tdm:
             flush()
-            dt = _normalize_date(tdm.group(2), fallback_month)
+            # German bank statements list booking date first and value date second.
+            dt = _normalize_date(tdm.group(1), fallback_month)
             rest = tdm.group(3).strip()
             amt_cents: int | None = None
             tm = trailing_amt_re.match(rest)
@@ -706,6 +714,28 @@ def extract_transactions_from_file(
     if lower.endswith(".xml"):
         txs, fiban = _extract_transactions_from_camt053(file_bytes, fallback_month)
         return txs, fiban, "csv"
+
+    if lower.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(file_bytes))
+            native_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as exc:
+            logger.info("Could not read embedded PDF text for %s; falling back to OCR: %s", filename, exc)
+            native_text = ""
+
+        has_account_statement_header = bool(
+            re.search(r"\bKontoauszug\b", native_text, re.I)
+            and re.search(r"\bIBAN\b", native_text, re.I)
+        )
+        if native_text and (
+            looks_like_bank_statement(native_text, filename)
+            or has_account_statement_header
+        ):
+            txs, file_iban = _extract_transactions_from_text(native_text, fallback_month)
+            if txs:
+                return txs, file_iban, "pdf_text"
 
     from app.services.paddle_ocr_service import extract_with_paddle_ocr
 

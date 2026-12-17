@@ -946,6 +946,102 @@ def test_volksbank_sh_statement_parsing_and_carryover_exclusion():
     assert txs[2]["amount_in_cents"] == 15_000
 
 
+def test_pdf_statement_uses_embedded_text_statement_year_and_booking_date(monkeypatch):
+    from types import SimpleNamespace
+
+    import pypdf
+    from app.services.money_tracking_service import extract_transactions_from_file
+
+    statement_text = (
+        "Frankfurter Volksbank Rhein/Main eG\n"
+        "Kontoauszug Nr. 8/2024\n"
+        "IBAN: DE89370400440532013000\n"
+        "alter Kontostand vom 30.08.2024 100,00 H\n"
+        "02.09. 02.09. Kundenzahlung 10,00 H\n"
+        "02.09. 31.08. EURO-UEBERWEISUNG Lieferant 20,00 S\n"
+        "neuer Kontostand vom 30.09.2024 90,00 H\n"
+        "Rechnung Nr. 123/2024\n"
+    )
+    page = SimpleNamespace(extract_text=lambda: statement_text)
+    monkeypatch.setattr(pypdf, "PdfReader", lambda _: SimpleNamespace(pages=[page]))
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.paddle_ocr_service",
+        SimpleNamespace(
+            extract_with_paddle_ocr=lambda **_: pytest.fail("Text-based bank statement should not use OCR")
+        ),
+    )
+
+    txs, file_iban, source = extract_transactions_from_file(
+        b"%PDF-test", "Kontoauszug.pdf", fallback_month="2026-12"
+    )
+
+    assert source == "pdf_text"
+    assert file_iban == "DE89370400440532013000"
+    assert [tx["date"] for tx in txs] == ["2024-09-02", "2024-09-02"]
+    assert sum(tx["amount_in_cents"] for tx in txs) == 1_000
+    assert sum(tx["amount_out_cents"] for tx in txs) == 2_000
+
+
+def test_volksbank_cash_withdrawal_labels_are_recognized():
+    from app.services.money_tracking_service import _is_cash_withdrawal_desc
+
+    assert _is_cash_withdrawal_desc("BAR-AUSZAHLUNG PN:5635")
+    assert _is_cash_withdrawal_desc("Auszahlung girocard PN:4679")
+
+
+def test_volksbank_cash_withdrawals_are_not_reported_as_missing_receipts(client: TestClient):
+    from app.services.money_tracking_service import create_statement_from_upload
+
+    client_id = f"cash-withdrawal-{uuid.uuid4().hex[:8]}"
+    db_dependency = next(app.dependency_overrides[get_db]())
+    db = db_dependency
+    try:
+        result = create_statement_from_upload(
+            db,
+            client_id=client_id,
+            stmt_type="bank",
+            month="2024-09",
+            currency="EUR",
+            opening_balance="1000.00",
+            closing_balance="700.00",
+            file_bytes=b"",
+            filename="cash-withdrawals.pdf",
+            bank_name="Volksbank",
+            iban="DE89370400440532013000",
+            manual_transactions=[
+                {
+                    "date": "2024-09-02",
+                    "description": "BAR-AUSZAHLUNG PN:5635",
+                    "amount_in": "0.00",
+                    "amount_out": "100.00",
+                },
+                {
+                    "date": "2024-09-03",
+                    "description": "Auszahlung girocard PN:4679",
+                    "amount_in": "0.00",
+                    "amount_out": "200.00",
+                },
+            ],
+        )
+
+        transactions = (
+            db.query(MoneyTransaction)
+            .filter(MoneyTransaction.statement_id == result["id"])
+            .all()
+        )
+        assert len(transactions) == 2
+        assert all(tx.status == "matched" for tx in transactions)
+        assert all(tx.is_cash_withdrawal for tx in transactions)
+        assert db.query(MoneyAlert).filter(
+            MoneyAlert.client_id == client_id,
+            MoneyAlert.type == "missing_receipts",
+        ).count() == 0
+    finally:
+        db.close()
+        db_dependency.close()
+
+
 def test_ingest_statement_routes_to_statement_only_never_receipt(client: TestClient):
     from app.services.money_tracking_service import ingest_bookkeeping_upload_to_money_tracking
 

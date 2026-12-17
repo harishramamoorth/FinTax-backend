@@ -459,7 +459,7 @@ class MoneyStatement(Base):
     file_iban: Mapped[str] = mapped_column(String(64), default="")
     file_url: Mapped[str] = mapped_column(String(500), default="")
     file_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
-    source: Mapped[str] = mapped_column(String(16), default="ocr")  # ocr | csv | manual
+    source: Mapped[str] = mapped_column(String(16), default="ocr")  # pdf_text | ocr | csv | manual
     uploaded_by: Mapped[str] = mapped_column(String(120), default="")
     client_note: Mapped[str] = mapped_column(String(500), default="")
     filename: Mapped[str] = mapped_column(String(255), default="")
