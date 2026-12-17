@@ -132,6 +132,84 @@ class DriveService:
         self._cache[key] = folder_id
         return folder_id
 
+    def _find_folder(self, svc, name: str, parent_id: str) -> str | None:
+        safe = name.replace("\\", "\\\\").replace("'", "\\'")
+        q = (
+            f"name = '{safe}' and '{parent_id}' in parents "
+            f"and mimeType = '{FOLDER_MIME}' and trashed = false"
+        )
+        response = svc.files().list(
+            q=q,
+            fields="files(id)",
+            pageSize=2,
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        ).execute(num_retries=2)
+        folders = response.get("files", [])
+        if len(folders) > 1:
+            raise RuntimeError(f"Multiple Drive folders named {name!r} exist under the expected parent.")
+        return folders[0]["id"] if folders else None
+
+    def trash_client_folder(self, client_folder: str) -> bool:
+        """Move an existing client's Drive folder and its contents to Drive Trash."""
+        svc = self._svc()
+        clientauth_id = self._find_folder(svc, "clientauth", settings.drive_root_folder_id)
+        if clientauth_id is None:
+            return False
+        folder_id = self._find_folder(svc, client_folder, clientauth_id)
+        if folder_id is None:
+            return False
+
+        item_ids = [folder_id]
+        seen_ids = {folder_id}
+        pending_folders = [folder_id]
+        while pending_folders:
+            parent_id = pending_folders.pop()
+            page_token = None
+            while True:
+                response = svc.files().list(
+                    q=f"'{parent_id}' in parents and trashed = false",
+                    fields="nextPageToken,files(id,mimeType)",
+                    pageSize=1000,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                ).execute(num_retries=2)
+                for item in response.get("files", []):
+                    item_id = item["id"]
+                    if item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+                    item_ids.append(item_id)
+                    if item.get("mimeType") == FOLDER_MIME:
+                        pending_folders.append(item_id)
+                page_token = response.get("nextPageToken")
+                if not page_token:
+                    break
+
+        for item_id in reversed(item_ids):
+            svc.files().update(
+                fileId=item_id,
+                body={"trashed": True},
+                supportsAllDrives=True,
+            ).execute(num_retries=5)
+
+        path_prefix = f"clientauth/{client_folder}"
+        self._path_cache = {
+            path: cached_id
+            for path, cached_id in self._path_cache.items()
+            if path != path_prefix and not path.startswith(f"{path_prefix}/")
+        }
+        self._cache = {
+            key: cached_id
+            for key, cached_id in self._cache.items()
+            if cached_id not in seen_ids
+        }
+        for item_id in seen_ids:
+            self._verified_folders.pop(item_id, None)
+        self._save_cache()
+        return True
+
     def ensure_path(self, parts: list[str]) -> str:
         """Create/find root/<parts...> and return an active (non-trashed) folder ID."""
         path_key = "/".join(parts)

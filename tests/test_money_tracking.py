@@ -19,7 +19,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.database import Base, get_db  # noqa: E402
 from app.auth import create_staff_token  # noqa: E402
 from app.config import settings  # noqa: E402
-from app.models import ClientAreaRecord, MoneyAlert, MoneyDocument, MoneyMatch, MoneyStatement, MoneyTransaction, StaffAccount  # noqa: E402
+from app.models import ClientAccount, ClientAreaRecord, MoneyAlert, MoneyDocument, MoneyMatch, MoneyStatement, MoneyTransaction, StaffAccount  # noqa: E402
 from app.services.money_tracking_service import run_reconciliation_checks  # noqa: E402
 from app.routers import money_tracking as money_tracking_router  # noqa: E402
 from main import app  # noqa: E402
@@ -102,6 +102,57 @@ def test_admin_money_endpoints_ignore_role_header_without_staff_token(client: Te
         headers={"Authorization": "Bearer invalid-token", "x-user-role": "admin"},
     )
     assert response.status_code == 403
+
+
+def test_admin_money_tracking_hides_archived_clients_but_keeps_provisional_clients(client: TestClient):
+    db = next(app.dependency_overrides[get_db]())
+    archived_folder = f"archived-{uuid.uuid4().hex[:8]}"
+    active_folder = f"active-{uuid.uuid4().hex[:8]}"
+    provisional_folder = f"provisional-{uuid.uuid4().hex[:8]}"
+    try:
+        db.add_all([
+            ClientAccount(
+                id=uuid.uuid4(),
+                username=f"archived-{uuid.uuid4().hex[:8]}",
+                password_hash="test-password",
+                company_name="Archived client",
+                client_folder=archived_folder,
+                is_active=False,
+            ),
+            ClientAccount(
+                id=uuid.uuid4(),
+                username=f"active-{uuid.uuid4().hex[:8]}",
+                password_hash="test-password",
+                company_name="Active client",
+                client_folder=active_folder,
+                is_active=True,
+            ),
+            MoneyStatement(
+                id=f"stmt-{uuid.uuid4().hex[:12]}",
+                client_id=archived_folder,
+                type="bank",
+                month="2026-12",
+            ),
+            MoneyStatement(
+                id=f"stmt-{uuid.uuid4().hex[:12]}",
+                client_id=provisional_folder,
+                type="bank",
+                month="2026-12",
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.get("/api/money/admin/clients")
+    assert response.status_code == 200
+    client_ids = {row["client_id"] for row in response.json()["clients"]}
+    assert active_folder in client_ids
+    assert provisional_folder in client_ids
+    assert archived_folder not in client_ids
+
+    archived_detail = client.get(f"/api/money/admin/client/{archived_folder}")
+    assert archived_detail.status_code == 404
 
 
 def test_duplicate_upload_triggers_warning_and_manual_fallback_works(client: TestClient):
@@ -296,25 +347,30 @@ def test_generic_client_upload_fails_without_drive_and_does_not_create_database_
 
 def test_uploaded_statement_is_persisted_and_visible_in_admin(client: TestClient):
     csv_bytes = b"Date,Description,In,Out\n2026-12-10,Customer deposit,125,0\n"
-    response = client.post(
-        "/api/money/statements/upload",
-        data={
-            "client_id": "client_a",
-            "type": "bank",
-            "country": "DE",
-            "month": "2026-12",
-            "currency": "EUR",
-            "opening_balance": "0",
-            "closing_balance": "125",
-            "bank_name": "Test Bank",
-            "iban": "DE89370400440532013000",
-        },
-        files={"file": ("statement.csv", csv_bytes, "text/csv")},
-        headers={"x-user-role": "admin"},
-    )
+    with patch("app.api.drive.stream", return_value=iter([csv_bytes])) as drive_stream:
+        response = client.post(
+            "/api/money/statements/upload",
+            data={
+                "client_id": "client_a",
+                "type": "bank",
+                "country": "DE",
+                "month": "2026-12",
+                "currency": "EUR",
+                "opening_balance": "0",
+                "closing_balance": "125",
+                "bank_name": "Test Bank",
+                "iban": "DE89370400440532013000",
+            },
+            files={"file": ("statement.csv", csv_bytes, "text/csv")},
+            headers={"x-user-role": "admin"},
+        )
+        assert response.status_code == 200
+        uploaded_statement = response.json()["statement"]
+        content = client.get(f"/api/files/{uploaded_statement['drive_file_id']}/content")
+        drive_stream.assert_called_once()
 
-    assert response.status_code == 200
-    uploaded_statement = response.json()["statement"]
+    assert content.status_code == 200
+    assert content.content == csv_bytes
     assert uploaded_statement["drive_sync_status"] == "synced"
 
     clients = client.get("/api/money/admin/clients").json()["clients"]
@@ -605,11 +661,15 @@ def test_iban_mismatch_statement_remains_visible_but_is_excluded_from_account_to
             MoneyDocument(
                 id="doc-test-receipt",
                 client_id="client_a",
+                drive_file_id="receipt-drive-id",
                 filename="client-receipt.pdf",
                 document_type="receipt",
+                vendor="Fuel Station",
+                date="2026-08-03",
                 amount_cents=1_000,
                 currency="EUR",
                 month="2026-08",
+                file_url="/api/files/receipt-drive-id/content",
             )
         )
         db.commit()
@@ -660,6 +720,12 @@ def test_iban_mismatch_statement_remains_visible_but_is_excluded_from_account_to
     assert needed_document["statement_id"] == "stmt-matched"
     assert needed_document["account_id"] == "account-a"
     assert needed_document["iban"] == "DE89370400440532013000"
+    receipt_detail = next(item for item in client_summary["documents"] if item["id"] == "doc-test-receipt")
+    assert receipt_detail["drive_file_id"] == "receipt-drive-id"
+    assert receipt_detail["vendor"] == "Fuel Station"
+    assert receipt_detail["date"] == "2026-08-03"
+    assert receipt_detail["amount"] == "10.00"
+    assert receipt_detail["receipt_status"] == "Not found on this statement"
 
     receipt_request = client.post(
         f"/api/money/admin/alerts/{missing_receipts['id']}/request-document",

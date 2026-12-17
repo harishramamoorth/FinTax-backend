@@ -1305,6 +1305,44 @@ def get_client_money_summary(
         if a.id not in received_account_ids
     ]
 
+    client_documents = (
+        db.query(MoneyDocument)
+        .filter(MoneyDocument.client_id == scoped_client)
+        .order_by(MoneyDocument.created_at.desc())
+        .all()
+    )
+    confirmed_document_ids = {
+        document_id
+        for (document_id,) in db.query(MoneyMatch.document_id)
+        .filter(MoneyMatch.client_id == scoped_client, MoneyMatch.status == "confirmed")
+        .all()
+    }
+    active_statement_months = {
+        statement_month
+        for (statement_month,) in db.query(MoneyStatement.month)
+        .filter(
+            MoneyStatement.client_id == scoped_client,
+            MoneyStatement.iban_mismatch.is_(False),
+        )
+        .all()
+        if statement_month
+    }
+
+    def _client_receipt_status(document: MoneyDocument) -> str:
+        if (
+            (document.document_type or "").lower() == "unreadable"
+            or int(document.amount_cents or 0) == 0
+            or not (document.vendor or "").strip()
+        ):
+            return "Needs review"
+        if document.id in confirmed_document_ids:
+            return "Matched"
+        if not active_statement_months or (
+            document.month and document.month not in active_statement_months
+        ):
+            return "Waiting for statement"
+        return "Not found on this statement"
+
     return {
         "client_id": scoped_client,
         "statements": [_serialize_statement_with_drive_status(db, s) for s in statements],
@@ -1338,6 +1376,24 @@ def get_client_money_summary(
             }
             for t in needed_txs
         ],
+        "documents": [
+            {
+                "id": document.id,
+                "drive_file_id": document.drive_file_id,
+                "filename": document.filename,
+                "document_type": document.document_type,
+                "vendor": document.vendor,
+                "date": document.date,
+                "amount": from_cents(document.amount_cents),
+                "currency": document.currency,
+                "month": document.month,
+                "file_url": document.file_url,
+                "is_linked": document.id in confirmed_document_ids,
+                "receipt_status": _client_receipt_status(document),
+            }
+            for document in client_documents
+            if not month or document.month == month
+        ],
     }
 
 
@@ -1349,16 +1405,24 @@ def list_admin_money_clients(
     """Client-wise health summary (5 states) for Admin Money Tracking master table."""
     month_filter = month if month and month != "all" else None
 
-    folders: dict[str, str] = {c.client_folder: c.company_name for c in db.query(ClientAccount).all()}
+    client_accounts = db.query(ClientAccount).all()
+    inactive_folders = {client.client_folder for client in client_accounts if not client.is_active}
+    folders: dict[str, str] = {
+        client.client_folder: client.company_name
+        for client in client_accounts
+        if client.is_active
+    }
     for (cid,) in db.query(MoneyStatement.client_id).distinct().all():
-        folders.setdefault(cid, cid)
+        if cid not in inactive_folders:
+            folders.setdefault(cid, cid)
     for (client_folder,) in (
         db.query(ClientAreaRecord.client_folder)
         .filter(ClientAreaRecord.area == "fibu")
         .distinct()
         .all()
     ):
-        folders.setdefault(client_folder, client_folder)
+        if client_folder not in inactive_folders:
+            folders.setdefault(client_folder, client_folder)
 
     accounts: dict[str, list[Any]] = defaultdict(list)
     for a in db.query(MoneyAccount).filter(MoneyAccount.active.is_(True)).all():
@@ -1507,6 +1571,10 @@ def get_admin_client_money_detail(
     status: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
+    client_account = db.query(ClientAccount).filter(ClientAccount.client_folder == client_id).first()
+    if client_account and not client_account.is_active:
+        raise HTTPException(status_code=404, detail="Client account is inactive.")
+
     all_client_stmts = (
         db.query(MoneyStatement)
         .filter(MoneyStatement.client_id == client_id)

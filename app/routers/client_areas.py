@@ -281,13 +281,23 @@ def list_client_area_records_for_staff(
     query = db.query(ClientAreaRecord).filter(ClientAreaRecord.area == area)
     if client_folder:
         query = query.filter(ClientAreaRecord.client_folder == client_folder)
+    client_accounts: list[ClientAccount] = []
+    if area in {"stamm", "post", "vert"}:
+        client_accounts = (
+            db.query(ClientAccount)
+            .filter(ClientAccount.is_active.is_(True))
+            .order_by(ClientAccount.company_name)
+            .all()
+        )
+        query = query.filter(
+            ClientAreaRecord.client_folder.in_({client.client_folder for client in client_accounts})
+        )
     if area == "fibu":
         query = query.filter(
             ClientAreaRecord.record_type.in_(("bank_account", "bookkeeping_submission", "action_request"))
         )
     records = query.order_by(ClientAreaRecord.updated_at.desc(), ClientAreaRecord.created_at.desc()).limit(limit).all()
     if area in {"stamm", "post", "vert"}:
-        client_accounts = db.query(ClientAccount).order_by(ClientAccount.company_name).all()
         clients = {client.client_folder: client.company_name for client in client_accounts}
         client_directory = [
             {

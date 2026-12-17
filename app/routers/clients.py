@@ -3,12 +3,38 @@ import re
 import uuid
 from typing import List
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from sqlalchemy import String, or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.drive_service import drive
-from app.models import ClientAccount, StaffAccount
+from app.models import (
+    AnthropicBatchRun,
+    Booking,
+    BookingAudit,
+    CalendarAppointment,
+    ClientAccount,
+    ClientAccountOverride,
+    ClientAccountingSettings,
+    ClientAreaRecord,
+    ClientCounterpartyRule,
+    ClientTodoState,
+    Counterparty,
+    DriveFile,
+    ExportBatch,
+    ExtractedDocument,
+    LlmCallLog,
+    MoneyAccount,
+    MoneyAlert,
+    MoneyAuditLog,
+    MoneyDocument,
+    MoneyMatch,
+    MoneyStatement,
+    MoneyTransaction,
+    StaffAccount,
+)
 from app.schemas import ClientCreate, ClientUpdate, ClientOut, ClientLoginIn, ClientLoginOut, StaffLoginIn, StaffCreate, StaffOut
+from app.routers.pipeline import require_staff
 from app.ws_events import publish_event
 from app.auth import (
     create_client_token,
@@ -159,6 +185,21 @@ def _to_client_out(account: ClientAccount) -> ClientOut:
     )
 
 
+def _client_scope(model, client_id: uuid.UUID, client_folder: str):
+    criteria = []
+    if hasattr(model, "client_folder"):
+        criteria.append(model.client_folder == client_folder)
+
+    client_id_column = getattr(model, "client_id", None)
+    if client_id_column is not None:
+        column_type = client_id_column.property.columns[0].type
+        criteria.append(client_id_column == (client_folder if isinstance(column_type, String) else client_id))
+
+    if not criteria:
+        raise ValueError(f"{model.__name__} has no client ownership field")
+    return criteria[0] if len(criteria) == 1 else or_(*criteria)
+
+
 @router.get("/clients", response_model=List[ClientOut])
 def get_clients(db: Session = Depends(get_db)):
     clients = db.query(ClientAccount).filter(ClientAccount.is_active == True).order_by(ClientAccount.created_at.desc()).all()
@@ -226,7 +267,7 @@ def create_client(payload: ClientCreate, background_tasks: BackgroundTasks, db: 
     db.add(new_account)
     db.commit()
     db.refresh(new_account)
-    publish_event("clients_updated", client_folder=new_account.client_folder, extra={"action": "create"})
+    publish_event("client_accounts_updated", client_folder=new_account.client_folder, extra={"action": "create"})
 
     return _to_client_out(new_account)
 
@@ -287,12 +328,16 @@ def update_client(client_id: str, payload: ClientUpdate, db: Session = Depends(g
 
     db.commit()
     db.refresh(account)
-    publish_event("clients_updated", client_folder=account.client_folder, extra={"action": "update"})
+    publish_event("client_accounts_updated", client_folder=account.client_folder, extra={"action": "update"})
     return _to_client_out(account)
 
 
 @router.delete("/clients/{client_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_client(client_id: str, db: Session = Depends(get_db)):
+def delete_client(
+    client_id: str,
+    db: Session = Depends(get_db),
+    _staff: dict = Depends(require_staff),
+):
     account = None
     try:
         val_uuid = uuid.UUID(client_id)
@@ -307,10 +352,94 @@ def delete_client(client_id: str, db: Session = Depends(get_db)):
             (ClientAccount.company_name == client_id)
         ).first()
 
-    if account:
-        account.is_active = False
+    if not account:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client account not found.")
+
+    client_id_value = account.id
+    client_folder = account.client_folder
+    drive_files = db.query(DriveFile).filter(DriveFile.client_folder == client_folder).all()
+
+    try:
+        if not drive.trash_client_folder(client_folder):
+            for drive_file in drive_files:
+                if drive.is_file_active(drive_file.drive_file_id):
+                    drive.trash(drive_file.drive_file_id)
+    except Exception as error:
+        logger.exception("Could not move Drive data to Trash for client folder %s", client_folder)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not remove the client's Google Drive data. Please retry the deletion.",
+        ) from error
+
+    try:
+        documents = db.query(ExtractedDocument).filter(
+            _client_scope(ExtractedDocument, client_id_value, client_folder)
+        ).all()
+        document_ids = [document.id for document in documents]
+        bookings = db.query(Booking).filter(
+            _client_scope(Booking, client_id_value, client_folder)
+        ).all()
+        booking_ids = [booking.id for booking in bookings]
+
+        if booking_ids:
+            db.query(BookingAudit).filter(BookingAudit.booking_id.in_(booking_ids)).delete(
+                synchronize_session=False
+            )
+        if document_ids:
+            db.query(LlmCallLog).filter(LlmCallLog.document_id.in_(document_ids)).delete(
+                synchronize_session=False
+            )
+        db.query(Booking).filter(
+            _client_scope(Booking, client_id_value, client_folder)
+        ).delete(synchronize_session=False)
+        db.query(ExtractedDocument).filter(
+            _client_scope(ExtractedDocument, client_id_value, client_folder)
+        ).delete(synchronize_session=False)
+        db.query(AnthropicBatchRun).filter(
+            _client_scope(AnthropicBatchRun, client_id_value, client_folder)
+        ).delete(synchronize_session=False)
+        db.query(ExportBatch).filter(
+            _client_scope(ExportBatch, client_id_value, client_folder)
+        ).delete(synchronize_session=False)
+        db.query(Counterparty).filter(
+            _client_scope(Counterparty, client_id_value, client_folder)
+        ).delete(synchronize_session=False)
+        db.query(ClientCounterpartyRule).filter(
+            ClientCounterpartyRule.client_id == client_id_value
+        ).delete(synchronize_session=False)
+        db.query(ClientAccountOverride).filter(
+            ClientAccountOverride.client_id == client_id_value
+        ).delete(synchronize_session=False)
+        db.query(ClientAccountingSettings).filter(
+            ClientAccountingSettings.client_id == client_id_value
+        ).delete(synchronize_session=False)
+
+        for model in (MoneyAlert, MoneyAuditLog, MoneyMatch, MoneyTransaction, MoneyDocument, MoneyStatement, MoneyAccount):
+            db.query(model).filter(
+                _client_scope(model, client_id_value, client_folder)
+            ).delete(synchronize_session=False)
+
+        for model in (ClientAreaRecord, ClientTodoState, CalendarAppointment, DriveFile):
+            db.query(model).filter(
+                _client_scope(model, client_id_value, client_folder)
+            ).delete(synchronize_session=False)
+
+        db.delete(account)
         db.commit()
-        publish_event("clients_updated", client_folder=account.client_folder, extra={"action": "delete"})
+    except Exception as error:
+        db.rollback()
+        logger.exception("Could not delete client data for folder %s", client_folder)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not delete all client data. Please retry the deletion.",
+        ) from error
+
+    publish_event("client_accounts_updated", client_folder=client_folder, extra={"action": "delete"})
+    publish_event(
+        "client_area_updated",
+        client_folder=client_folder,
+        extra={"area": "stamm", "action": "delete"},
+    )
     return None
 
 
